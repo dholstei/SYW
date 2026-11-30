@@ -18,12 +18,15 @@ part of the work. The idea and goals are in [SYW.md](SYW.md). This README covers
 | `MainWindow.h` / `MainWindow.cpp` | **Qt front end**: File and View menus, branch/commit/file tree, Markdown popup viewer, snapshot diff, editor process, file watching. Wires the hooks. |
 | `Error.h` | `Error` object, `MSG_ERR()` and the `Error::Publisher` output hook. |
 | `Makefile` | GNU make build (explicit Qt flags, `moc` rule). |
+| `CMakeLists.txt` | CMake build for MSVC x64 and Ninja. Links the XmlCls C++ library and stages the Qt runtime beside `SYW.exe`. |
 | `SYW.md` | Design document: the "why". |
 
 The headers are documented with Doxygen-style comments (`@brief`, `@param`, `@details`), so
 `doxygen` can generate API docs if you add a `Doxyfile`.
 
 ## Build
+
+### Linux (GNU make)
 
 Requirements: GNU make, g++ (C++17 or later), Qt 6 Widgets, and the sibling repositories `../XmlCls` and
 `../cpp-base64` that the link line currently expects.
@@ -38,18 +41,91 @@ gmake clean
 `MainWindow.h` contains `Q_OBJECT`, so the Makefile runs Qt's `moc` to produce `moc_MainWindow.cpp`
 before compiling. Build output is also logged to `Install.log`.
 
+### Windows 11 x64 (MSVC 2022 and Ninja)
+
+Install the Visual Studio 2022 **Desktop development with C++** workload, CMake 3.21 or newer,
+Ninja, Git, and the Qt 6 **MSVC 2022 64-bit** desktop kit with Qt Widgets. Run the build commands
+from the **x64 Native Tools Command Prompt for VS 2022**. Running `cl` there should report `for x64`.
+
+SYW uses the same dependency layout as the Windows XmlCls build. Keep `SYW`, `XmlCls`,
+`libxml2`, and `vcpkg` under the same parent directory. XmlCls fetches its sibling `cpp-base64`
+checkout if needed. If you already built XmlCls this way, go straight to the SYW build below.
+
+For a fresh setup, run these commands from the parent directory where you keep your repositories:
+
+```bat
+git clone https://github.com/dholstei/SYW.git
+git clone https://github.com/dholstei/XmlCls.git
+git clone https://gitlab.gnome.org/GNOME/libxml2.git
+git clone https://github.com/microsoft/vcpkg.git
+vcpkg\bootstrap-vcpkg.bat -disableMetrics
+vcpkg\vcpkg.exe install openssl:x64-windows-static-md
+cmake -S libxml2 -B libxml2\build-ninja-x64 -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON -DLIBXML2_WITH_ICONV=OFF
+cmake --build libxml2\build-ninja-x64
+cd SYW
+```
+
+Build SYW from its repository root:
+
+```bat
+git submodule update --init --recursive
+cmake -S . -B build-win64 -G Ninja
+cmake --build build-win64
+```
+
+Ninja builds Release by default for this project. CMake selects the newest installed kit matching
+`C:\Qt\6.*\msvc2022_64`. For a different installation, add `-DQT_KIT="D:/Qt/6.8.3/msvc2022_64"`
+to the configure command, using your actual kit path. The build links XmlCls against the existing
+libxml2 build and places the runtime DLLs and Qt platform plugins alongside `build-win64\SYW.exe`.
+
 ## Run
+
+### Linux
 
 ```sh
 ./SYW                      # then File > Open...
 ./SYW --file path/to/document.docx
 ```
 
-Runtime requirements:
+### Windows
+
+Install Pandoc for DOCX-to-Markdown conversion with the package ID from the [Pandoc Windows installation guide](https://pandoc.org/installing.html#windows).
+
+```bat
+winget install --source winget --exact --id JohnMacFarlane.Pandoc
+```
+
+Open a fresh command prompt so SYW inherits the updated `PATH`. From the SYW repository root, run:
+
+```bat
+where.exe pandoc
+pandoc --version
+build-win64\SYW.exe
+```
+
+Before opening your first document, choose **File > Configure** and select **Default for all
+documents**. For a standard LibreOffice install, enter these values exactly as shown:
+
+| Field | Value |
+|---|---|
+| Editor command | `"C:\Program Files\LibreOffice\program\soffice.exe" "%s"` |
+| To Markdown | `pandoc "%s.docx" -t markdown -o "%s.md"` |
+
+Click **OK**, then **File > Open** and choose a DOCX in a Git repository. The editor receives the
+full document path. The two Markdown placeholders receive the path without its extension, so saving
+`Meeting notes.docx` produces `Meeting notes.md` beside it. LibreOffice Writer has been tested on
+Windows 11 x64. Microsoft Word testing is pending.
+
+Windows defaults live in `%USERPROFILE%\.syw.xml`. If an editor or converter setting changes when
+you open a document, run `git rev-parse --absolute-git-dir` in the **document's repository**.
+An `<editor>` or `<to_Markdown>` entry in that directory's `.syw.xml` overrides the corresponding
+user default.
+
+### Runtime requirements on both platforms
 
 - the **document must be inside a git repository** (a new repo with no commits is fine; the first save
   makes the initial commit),
-- `git`, `pandoc` and the editor from the `editor` template (default: LibreOffice via Flatpak) on `PATH`,
+- `git` and `pandoc` on `PATH`, plus the editor specified in **File > Configure**,
 - `git config user.name` / `user.email` set, otherwise commits fail (the error says so).
 
 SYW changes the process **current directory** to the document's directory on open, and runs all git and
@@ -221,17 +297,11 @@ Code that calls `Open()` or `Save()` can inspect `if (syw.err)` afterwards. In t
 
 ## Roadmap
 
-- **Windows build** (macOS after that). The code is Qt-portable; what needs work:
-  - Build system: the GNU `Makefile` assumes Linux paths and `g++`. Needs a Windows toolchain (MSVC or MinGW)
-    with Qt 6 for that compiler, and libxml2 (vcpkg, Conan or a local build; see the XmlCls README).
-  - `diff_match_patch.h`: its `enum Operation { DELETE, INSERT, EQUAL }` collides with the `DELETE` macro from
-    `<windows.h>`. Rename the enumerator in the submodule patch, or `#undef DELETE` before including it.
-  - XmlCls is POSIX-only as written: `gmtime_r`, `<unistd.h>`, `<sys/file.h>`/`flock` (`FileLock`), `fsync`-style
-    flushing and `access()` need Windows equivalents (`gmtime_s`, `LockFileEx`, `_commit`, `_access`).
+- macOS build.
+- Windows follow-up:
   - `fopen()` on a UTF-8 path fails for non-ASCII names (use `_wfopen` with the path converted by Qt), in `SYW::Open()`
     and in the configuration-file checks.
   - Default `editor` template (`flatpak ...`) is Linux-only; ship a per-platform default (LibreOffice's `soffice.exe`).
-  - Check quoting in the command templates under `QProcess::splitCommand()`, and git/pandoc being on `PATH`.
   - Re-check the greyed-out menu entries (palette workaround in `MainWindow::buildMenu()`) on both platforms.
 - Actions on tree selections (checkout).
 - Git actions navigation: branches, diffs, timeline.
