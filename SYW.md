@@ -2,7 +2,7 @@
 
 ## Overview
 
-SYW (Show Your Work) is a lightweight system for recording, preserving, and reviewing the evolution of thought.  Rather than evaluating only a final document, SYW captures the intellectual process that created it. Drafts, revisions, alternate ideas, branching lines of reasoning, source additions, corrections, and refinements become part of the record.
+SYW (Show Your Work) is a [**writing process management**](https://fmw.iza.uni-goettingen.de/en/678935.html) tool, a lightweight system for recording, preserving, and reviewing the **evolution of thought**.  As a document develops, writers can save a draft and explain what changed and why. Alternate ideas, branching lines of reasoning, new sources, corrections, and refinements become part of the record. Authors and collaborators can revisit an earlier draft, compare two versions, and trace how a conclusion took shape.
 
 SYW is built on a simple observation:
 

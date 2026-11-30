@@ -23,7 +23,7 @@ INCLUDES:=$(INCLUDES) -I./ -I../XmlCls -I../cpp-base64 -Iextern/diff-match-patch
 INCLUDES:=$(INCLUDES) -I$(QT_INC) -I$(QT_INC)/QtCore -I$(QT_INC)/QtGui -I$(QT_INC)/QtWidgets
 LDFLAGS=$(DEBUG)
 LDLIBS:=-lpthread -lxml2 -L$(QT_LIB) -lQt6Widgets -lQt6Gui -lQt6Core -Wl,-rpath,$(QT_LIB)
-LIBXML:=../XmlCls/XmlCls.a ../XmlCls/XmlClsLib.so ../cpp-base64/libBase64.a
+LIBXML:=../XmlCls/XmlCls.a -L../XmlCls -l:XmlClsLib.so ../cpp-base64/libBase64.a -Wl,-rpath,'$$ORIGIN/../XmlCls'
 # ifeq ($(STATIC),)
 # else
 # endif
@@ -63,7 +63,7 @@ SYW.o MainWindow.o: SYW.h MainWindow.h
 		then echo "--- Archive \"$@\": Success ---" | $(LOGGER) ;\
 		else echo "--- Archive \"$@\": FAILURE! ---" | $(LOGGER) ; exit 1; fi
 
-SYW:	SYW.o MainWindow.o moc_MainWindow.o diff_match_patch.o $(LIBXML)
+SYW:	SYW.o MainWindow.o moc_MainWindow.o diff_match_patch.o
 	@mkdir -p $(BINDIR)
 	@if $(CXX) -o $@ $^ $(LDLIBS) $(LIBXML);\
 		then echo "--- Link \"$@\": Success ---" | $(LOGGER) ;\
