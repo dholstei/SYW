@@ -7,7 +7,9 @@
 
 #include <QFileSystemWatcher>
 #include <QMainWindow>
+#include <QLockFile>
 #include <QProcess>
+#include <memory>
 #include <QTimer>
 
 #include "SYW.h"
@@ -84,6 +86,16 @@ private:
     void wireSyw();
     /// Watch SYW::CurrentFile for changes. Called after every save because editors replace the file.
     void watchFile();
+    /// Watch the user's Downloads directory and open the configured URL.
+    bool openBrowser();
+    /// Return completed exports for this document in oldest-first order.
+    QStringList markdownExports() const;
+    /// Move each export to the repository and record it through the usual commit flow.
+    bool importExports();
+    QString downloads;
+    std::unique_ptr<QLockFile> exportLock;
+    bool importing = false;
+    bool pendingRevision = false;      ///< Retry a failed Git operation before moving the next export.
     /**
      * @brief Rebuild the tree from SYW::Branches.
      *

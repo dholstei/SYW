@@ -124,6 +124,13 @@ public:
      */
     bool auto_push = true;
 
+    /// Online editor settings from <editor online="1">. The name excludes the .md extension.
+    bool online = false;
+    std::string browser, link, exportName;
+
+    /// Prepare the download watcher and launch the configured browser independently.
+    std::function<bool()> OpenBrowser = []() { return false; };
+
     /// PID of the running editor process, or 0 when no editor is running.
     long EditorPID = 0;
     /// Absolute path of the open file; empty (`""`) when no file is open.
@@ -197,11 +204,14 @@ public:
     std::function<std::string(const std::string&)> AbsPath = [](const std::string& file) { return file; };
 
     /**
-     * @brief Make the directory containing `file` the current directory.
+     * @brief Enter the directory containing the selected file.
      * @param file Absolute path of a file.
      * @returns `false` on failure.
      */
     std::function<bool(const std::string&)> CdToFile = [](const std::string&) { return false; };
+
+    /// Enter the selected online repository directory.
+    std::function<bool(const std::string&)> CdToRepo = [](const std::string&) { return false; };
 
     /**
      * @brief `file` without its extension, directory kept.
@@ -267,46 +277,32 @@ public:
     void SetErr(lvl level, const char* msg, const char* fmt, ...);
 
     /**
-     * @brief Launch the editor on `file`.
-     *
-     * Sequence (each step records an error in @ref err and stops on failure):
-     *  1. refuse if an editor is already running (WARN),
-     *  2. resolve the absolute path and check it fits in @ref CurrentFile,
-     *  3. check that the file can be opened for reading (`fopen`),
-     *  4. change the current directory to the file's directory,
-     *  5. check that the directory is a git repository (see RefreshLog()); a repository with no
-     *     commits yet is fine,
-     *  6. launch the editor and record its PID, then call @ref OnOpened.
-     *
-     * @param file Path of the document, absolute or relative.
+     * @brief Open a document or an online writing session in its Git repository.
+     * @param file Path to the document or repository.
+     * @param repository True when the selected path is a repository directory.
+     * @details Loads the repository configuration and launches the configured editor.
+     * An online session watches for Markdown exports until the user quits SYW.
      */
-    void Open(const std::string& file);
+    void Open(const std::string& file, bool repository = false);
 
     /// Ask the user for a file name (see @ref GetFileName) and Open() it; does nothing if cancelled.
     void Open() {
         std::string fileName = GetFileName();
-        if (!fileName.empty()) Open(fileName);
+        if (!fileName.empty()) Open(fileName, online);
     }
 
     /**
-     * @brief The file has been modified, do the `thing`.
-     *
-     * Sequence (each step records an error in @ref err and stops on failure):
-     *  1. convert the DOCX to Markdown with @ref to_Markdown,
-     *  2. `git add` the DOCX and the Markdown file,
-     *  3. `git diff --cached --quiet` to see whether either changed; if not, stop quietly,
-     *  4. ask for a commit message (@ref GetCommitMessage); an empty answer skips the commit,
-     *  5. `git commit -F <file> -- <docx> <md>` (only those two paths are committed),
-     *  6. refresh the branch / commit / file lists (see RefreshLog()).
-     *
-     * @ref OnSaved is always called, then the error (if any) is published. Nothing is pushed.
+     * @brief Record a desktop save or an imported Markdown export.
+     * @details Converts desktop documents before staging the document and Markdown.
+     * Online sessions stage the imported Markdown directly. A change prompts for
+     * a revision message, refreshes history, and follows the configured push setting.
      */
     void Save();
 
     /**
      * @brief The editing process has completed, do the `other thing` and quit the program.
      *
-     * Performs a final Save(), clears the editor state and calls @ref Quit.
+     * Performs a final desktop Save(), clears the editor state and calls @ref Quit.
      */
     void Exit();
 
@@ -353,7 +349,7 @@ public:
      *
      * Called by Open() after the repository has been found (and before the editor is launched, since it
      * may change @ref editor). Sets @ref DocConfigPath. A missing file is not an error. A broken file
-     * is reported, and Open() carries on with the values it had.
+     * is reported before an editor is launched.
      *
      * @returns `true` on success; `false` with @ref err set on failure.
      */

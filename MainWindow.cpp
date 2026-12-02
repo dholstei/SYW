@@ -14,6 +14,12 @@
 #include <QDialog>
 #include <QDialogButtonBox>
 #include <QDateTime>
+#include <QDesktopServices>
+#include <QRegularExpression>
+#include <QSaveFile>
+#include <QScopedValueRollback>
+#include <QStandardPaths>
+#include <QUrl>
 #include <QDir>
 #include <QFileDialog>
 #include <QFileInfo>
@@ -199,7 +205,7 @@ MainWindow::MainWindow(SYW& s, QWidget* parent)
     tree->setHeaderLabels({"Branch / Commit / File", "Date", "Author"});
     tree->setUniformRowHeights(true);
     tree->setSelectionMode(QAbstractItemView::ExtendedSelection);   // Ctrl/Shift: pick two snapshots later
-    new QTreeWidgetItem(tree, QStringList("Open a file to launch the editor."));
+    new QTreeWidgetItem(tree, QStringList("Open a document or an online repository to begin."));
     tree->setEnabled(false);              // active only while an editor is running
     setCentralWidget(tree);
 
@@ -224,7 +230,11 @@ MainWindow::MainWindow(SYW& s, QWidget* parent)
     debounce.setSingleShot(true);
     debounce.setInterval(500);
     connect(&watcher, &QFileSystemWatcher::fileChanged, this, [this]() { debounce.start(); });
-    connect(&debounce, &QTimer::timeout, this, [this]() { syw.Save(); });
+    connect(&watcher, &QFileSystemWatcher::directoryChanged, this, [this]() { debounce.start(); });
+    connect(&debounce, &QTimer::timeout, this, [this]() {
+        if (exportLock) importExports();
+        else if (syw.CurrentFile[0] && !syw.online) syw.Save();
+    });
 }
 
 /**
@@ -242,6 +252,12 @@ void MainWindow::buildMenu()
     QAction* open = file->addAction("&Open...");
     open->setShortcut(QKeySequence::Open);
     connect(open, &QAction::triggered, this, [this]() { syw.Open(); });
+
+    QAction* openRepo = file->addAction("Open Online &Repository...");
+    connect(openRepo, &QAction::triggered, this, [this]() {
+        const QString repo = QFileDialog::getExistingDirectory(this, "Open online document repository");
+        if (!repo.isEmpty()) syw.Open(repo.toStdString(), true);
+    });
 
     QAction* configureAct = file->addAction("&Configure...");
     connect(configureAct, &QAction::triggered, this, [this]() { configure(); });
@@ -292,6 +308,8 @@ void MainWindow::buildMenu()
 void MainWindow::wireSyw()
 {
     syw.GetFileName = [this]() {
+        if (syw.online)
+            return QFileDialog::getExistingDirectory(this, "Open online document repository").toStdString();
         return QFileDialog::getOpenFileName(this, "Open document", QString(),
                                             "Word documents (*.docx);;All files (*)")
             .toStdString();
@@ -302,7 +320,11 @@ void MainWindow::wireSyw()
     };
 
     syw.CdToFile = [](const std::string& file) {
-        return QDir::setCurrent(QFileInfo(QString::fromUtf8(file.c_str())).absolutePath());
+        const QFileInfo selected(QString::fromStdString(file));
+        return QDir::setCurrent(selected.absolutePath());
+    };
+    syw.CdToRepo = [](const std::string& path) {
+        return QDir::setCurrent(QString::fromStdString(path));
     };
 
     syw.BasePath = [](const std::string& file) {
@@ -358,6 +380,8 @@ void MainWindow::wireSyw()
         return static_cast<long>(editorProc.processId());
     };
 
+    syw.OpenBrowser = [this]() { return openBrowser(); };
+
     syw.DiffHtml = DiffToHtml;
 
     syw.HomeDir = []() { return QDir::homePath().toStdString(); };
@@ -369,7 +393,9 @@ void MainWindow::wireSyw()
     syw.OnOpened = [this]() {
         tree->setEnabled(true);
         pushAct->setEnabled(true);
-        statusBar()->showMessage("Editing " + QString::fromUtf8(syw.CurrentFile));
+        statusBar()->showMessage(syw.online
+            ? "Watching for " + QDir(downloads).filePath(QString::fromStdString(syw.exportName) + ".md")
+            : "Editing " + QString::fromUtf8(syw.CurrentFile));
         watchFile();
         showTree();
     };
@@ -386,8 +412,126 @@ void MainWindow::wireSyw()
 void MainWindow::watchFile()
 {
     const QString path = QString::fromUtf8(syw.CurrentFile);
-    if (path.isEmpty() || watcher.files().contains(path)) return;
+    if (syw.online || path.isEmpty() || watcher.files().contains(path)) return;
     if (QFileInfo::exists(path)) watcher.addPath(path);
+}
+
+QStringList MainWindow::markdownExports() const
+{
+    const QString name = QRegularExpression::escape(QString::fromStdString(syw.exportName));
+    const QRegularExpression pattern("\\A" + name + "(?: \\([0-9]+\\))?\\.md\\z");
+    const QDir dir(downloads);
+    QStringList files;
+    for (const QString& file : dir.entryList({"*.md"}, QDir::Files | QDir::NoSymLinks | QDir::Hidden,
+                                             QDir::Time | QDir::Reversed)) {
+        if (pattern.match(file).hasMatch()) files.append(dir.filePath(file));
+    }
+    return files;
+}
+
+bool MainWindow::openBrowser()
+{
+    const QString name = QString::fromStdString(syw.exportName);
+    // A single portable basename. This also keeps cleanup and Git paths inside their directories.
+    static const QRegularExpression invalid(R"re([<>:"/\\|?*\x00-\x1f])re");
+    if (name.trimmed().isEmpty() || name == "." || name == ".." || invalid.match(name).hasMatch()) {
+        syw.SetErr(ERR, "Expected an export basename in editor/name/@value", "%s", syw.exportName.c_str());
+        return false;
+    }
+    const QString link = QString::fromStdString(syw.link);
+    const QUrl url(link, QUrl::StrictMode);
+    if (!url.isValid() || url.host().isEmpty() || (url.scheme() != "https" && url.scheme() != "http")) {
+        syw.SetErr(ERR, "Expected a web document URL in editor/link", "%s", syw.link.c_str());
+        return false;
+    }
+    QStringList args = QProcess::splitCommand(QString::fromStdString(syw.browser));
+    QString program;
+    if (!args.isEmpty()) {
+        program = args.takeFirst();
+        const int arg = args.indexOf("%s");
+        if (arg < 0 || args.count("%s") != 1) {
+            syw.SetErr(ERR, "Browser command needs one %s argument", "%s", syw.browser.c_str());
+            return false;
+        }
+        args[arg] = link;
+    }
+
+    downloads = QStandardPaths::writableLocation(QStandardPaths::DownloadLocation);
+    const QDir dir(downloads);
+    if (downloads.isEmpty() || !dir.exists() || QFileInfo(downloads) == QFileInfo(QString::fromStdString(syw.RepoRoot))) {
+        syw.SetErr(ERR, "Downloads must exist and be separate from the repository root", "%s", qPrintable(downloads));
+        return false;
+    }
+    auto lock = std::make_unique<QLockFile>(dir.filePath(".syw-" + name + ".lock"));
+    lock->setStaleLockTime(0);
+    if (!lock->tryLock()) {
+        syw.SetErr(ERR, "Could not reserve the Downloads filename for this session", "%s", qPrintable(name));
+        return false;
+    }
+    if (!watcher.addPath(downloads)) {
+        syw.SetErr(ERR, "Cannot watch Downloads", "%s", qPrintable(downloads));
+        return false;
+    }
+    for (const QString& file : markdownExports()) {
+        QFile stale(file);
+        if (!stale.remove()) {
+            watcher.removePath(downloads);
+            syw.SetErr(ERR, "Cannot clear previous export", "%s: %s", qPrintable(file), qPrintable(stale.errorString()));
+            return false;
+        }
+    }
+    const bool launched = program.isEmpty() ? QDesktopServices::openUrl(url)
+                                            : QProcess::startDetached(program, args);
+    if (!launched) {
+        watcher.removePath(downloads);
+        syw.SetErr(ERR, "Cannot open the browser", "%s", qPrintable(program));
+        return false;
+    }
+    exportLock = std::move(lock);
+    return true;
+}
+
+bool MainWindow::importExports()
+{
+    if (importing) return false;          // the revision prompt runs a nested Qt event loop
+    QScopedValueRollback<bool> busy(importing, true);
+    const QString target = QString::fromUtf8(syw.CurrentFile);
+    for (;;) {
+        if (pendingRevision) {
+            syw.Save();
+            if (syw.err) return false;
+            pendingRevision = false;
+        }
+        const auto exports = markdownExports();
+        if (exports.isEmpty()) return true;
+        const QString path = exports.first();
+        QFile source(path);
+        QSaveFile destination(target);   // atomic replacement, including across file systems
+        if (QFileInfo(target).isSymLink() || !source.open(QIODevice::ReadOnly)
+            || !destination.open(QIODevice::WriteOnly)) {
+            syw.SetErr(ERR, "Cannot import Markdown export", "%s -> %s", qPrintable(path), qPrintable(target));
+            MSG_ERR(syw.err);
+            return false;
+        }
+        char buffer[65536];
+        qint64 size;
+        while ((size = source.read(buffer, sizeof buffer)) > 0) {
+            if (destination.write(buffer, size) != size) break;
+        }
+        source.close();
+        if (size != 0 || !destination.commit()) {
+            syw.SetErr(ERR, "Cannot replace repository Markdown", "%s -> %s", qPrintable(path), qPrintable(target));
+            MSG_ERR(syw.err);
+            return false;
+        }
+        if (!source.remove()) {
+            syw.SetErr(ERR, "Cannot remove imported export", "%s: %s", qPrintable(path), qPrintable(source.errorString()));
+            MSG_ERR(syw.err);
+            return false;
+        }
+        // Release the download name before the modal commit prompt. Scan again afterwards.
+        pendingRevision = true;
+    }
 }
 
 /**
@@ -587,6 +731,25 @@ void MainWindow::configure()
     QLineEdit* editor = field("Editor command (%s = the document)", syw.editor);
     QLineEdit* toMd = field("To Markdown (%s = path without .docx/.md)", syw.to_Markdown);
 
+    QCheckBox* online = new QCheckBox("Use an online editor", &dlg);
+    online->setChecked(syw.online);
+    form->addRow(online);
+    QLineEdit* browser = field("Browser command (%s = URL)", syw.browser);
+    browser->setPlaceholderText("Leave empty to use the system browser");
+    QLineEdit* link = field("Document URL", syw.link);
+    QLineEdit* name = field("Export filename (without .md)", syw.exportName);
+    const bool idle = !syw.CurrentFile[0];
+    online->setEnabled(idle);
+    auto selectEditor = [=](bool web) {
+        editor->setEnabled(!web);
+        toMd->setEnabled(!web);
+        browser->setEnabled(idle && web);
+        link->setEnabled(idle && web);
+        name->setEnabled(idle && web);
+    };
+    connect(online, &QCheckBox::toggled, &dlg, selectEditor);
+    selectEditor(syw.online);
+
     QComboBox* level = new QComboBox(&dlg);
     level->addItems({"Word", "Line", "Paragraph"});     // index == SYW::diffLevel
     level->setCurrentIndex(int(syw.DiffLevel));
@@ -626,6 +789,10 @@ void MainWindow::configure()
 
     syw.git_server = server->text().toUtf8().constData();
     syw.git_user = user->text().toUtf8().constData();
+    syw.online = online->isChecked();
+    syw.browser = browser->text().toStdString();
+    syw.link = link->text().trimmed().toStdString();
+    syw.exportName = name->text().toStdString();
     syw.editor = editor->text().toUtf8().constData();
     syw.to_Markdown = toMd->text().toUtf8().constData();
     syw.DiffLevel = SYW::diffLevel(level->currentIndex());
@@ -654,6 +821,12 @@ void MainWindow::push()
  */
 void MainWindow::closeEvent(QCloseEvent* event)
 {
+    if (importing) {
+        event->ignore();
+        return;
+    }
+    if (exportLock) importExports();     // pick up completed downloads still in the debounce window
+    debounce.stop();
     if (editorProc.state() != QProcess::NotRunning) {
         editorProc.disconnect(this);       // we handle the shutdown ourselves
         editorProc.terminate();

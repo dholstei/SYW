@@ -39,11 +39,11 @@ std::function<void(const Error&)> Error::Publisher = [](const Error& e) {
  *     detail text).
  *  3. Creates the SYW session and the MainWindow, which wires the SYW hooks to Qt.
  *  3a. Loads the default configuration (SYW::LoadConfig()).
- *  4. Handles the optional `--file <path>` argument by calling SYW::Open().
+ *  4. Opens the optional document or online repository supplied on the command line.
  *  5. Runs the Qt event loop until SYW::Quit is called.
  *
  * @param argc Argument count.
- * @param argv Arguments. Supported: `--file <path>` (open that document at startup).
+ * @param argv Arguments. Use `--file <document>` or `--repo <directory>` to start a session.
  * @returns The exit code of the Qt event loop.
  */
 int main(int argc, char** argv) {
@@ -72,10 +72,10 @@ int main(int argc, char** argv) {
 
     syw.LoadConfig();         // ~/.syw.xml; errors are published, the compiled-in defaults stay in force
 
-    for (int i = 1; i < argc; ++i) {
-        if (strcmp(argv[i], "--file") == 0 && i + 1 < argc) {
-            syw.Open(argv[i + 1]); ++i; // Skip the next argument since it's the file name
-        }
+    const QStringList args = app.arguments();
+    for (int i = 1; i + 1 < args.size(); ++i) {
+        const bool repository = args[i] == "--repo";
+        if (repository || args[i] == "--file") syw.Open(args[++i].toStdString(), repository);
     }
 
     // Main loop of the application (ends when SYW::Quit is called)
@@ -115,7 +115,7 @@ void SYW::SetErr(lvl level, const char* msg, const char* fmt, ...)
  * On any failure after @ref CurrentFile was set, it is cleared again so the session returns to "no file
  * open". Command lines are built with snprintf() and checked for truncation.
  */
-void SYW::Open(const std::string& file)
+void SYW::Open(const std::string& file, bool repository)
 {
     std::string abs;
     FILE* fp;
@@ -124,7 +124,7 @@ void SYW::Open(const std::string& file)
 
     err = Error();
 
-    if (EditorPID != 0) {
+    if (CurrentFile[0]) {
         SetErr(WARN, "An editor is already running", "%s", CurrentFile);
         goto done;
     }
@@ -140,15 +140,17 @@ void SYW::Open(const std::string& file)
         goto done;
     }
 
-    fp = fopen(abs.c_str(), "rb");
-    if (!fp) {
-        SetErr(ERR, "Cannot open file", "%s: %s", abs.c_str(), strerror(errno));
-        goto done;
+    if (!repository) {
+        fp = fopen(abs.c_str(), "rb");
+        if (!fp) {
+            SetErr(ERR, "Cannot open file", "%s: %s", abs.c_str(), strerror(errno));
+            goto done;
+        }
+        fclose(fp);
     }
-    fclose(fp);
 
-    if (!CdToFile(abs)) {
-        SetErr(ERR, "Cannot change to the file's directory", "%s", abs.c_str());
+    if (!(repository ? CdToRepo(abs) : CdToFile(abs))) {
+        SetErr(ERR, "Cannot enter the selected directory", "%s", abs.c_str());
         goto done;
     }
 
@@ -160,9 +162,32 @@ void SYW::Open(const std::string& file)
         goto done;
     }
 
-    // Per-document settings may override the editor; a broken file was already reported by LoadDocConfig().
-    LoadDocConfig();
-    err = Error();
+    // Reapply user defaults before reading this repository's overrides on a retry.
+    if ((!DefaultConfigPath.empty() && !LoadConfig()) || !LoadDocConfig()) {
+        CurrentFile[0] = '\0';
+        return;                         // configuration routines already published the error
+    }
+
+    if (online) {
+        const std::string target = RepoRoot + "/" + exportName + ".md";
+        if (target.size() >= sizeof CurrentFile) {
+            SetErr(ERR, "Markdown path too long", "%s", target.c_str());
+        } else {
+            snprintf(CurrentFile, sizeof CurrentFile, "%s", target.c_str());
+            if (OpenBrowser()) {
+                OnOpened();
+                return;
+            }
+            if (!err) SetErr(ERR, "Could not start the online editor", "%s", link.c_str());
+        }
+        CurrentFile[0] = '\0';
+        goto done;
+    }
+    if (repository) {
+        SetErr(ERR, "Choose an online editor in File > Configure", "%s", DocConfigPath.c_str());
+        CurrentFile[0] = '\0';
+        goto done;
+    }
 
     n = snprintf(cmd, sizeof cmd, editor.c_str(), CurrentFile);
     if (n < 0 || (size_t)n >= sizeof cmd) {
@@ -194,7 +219,7 @@ done:
  */
 void SYW::Save()
 {
-    std::string base, out, msg;
+    std::string base, out, msg, paths;
     char cmd[8192], md[4096], msgfile[] = "syw-commit-msg.tmp";
     int n, rc, werr;
     bool committed = false;
@@ -203,28 +228,32 @@ void SYW::Save()
     if (CurrentFile[0] == '\0') return;
     err = Error();
 
-    // --- DOCX -> Markdown ---
-    base = BasePath(CurrentFile);
-    n = snprintf(cmd, sizeof cmd, to_Markdown.c_str(), base.c_str(), base.c_str());
-    if (n < 0 || (size_t)n >= sizeof cmd) {
-        SetErr(ERR, "Markdown conversion command too long", "%s", base.c_str());
-        goto done;
+    paths = std::string("\"") + CurrentFile + "\"";
+    if (!online) {
+        // --- DOCX -> Markdown ---
+        base = BasePath(CurrentFile);
+        n = snprintf(cmd, sizeof cmd, to_Markdown.c_str(), base.c_str(), base.c_str());
+        if (n < 0 || (size_t)n >= sizeof cmd) {
+            SetErr(ERR, "Markdown conversion command too long", "%s", base.c_str());
+            goto done;
+        }
+
+        rc = Shell(cmd, out);
+        if (rc != 0) {
+            SetErr(ERR, "Markdown conversion failed", "exit code %d\n%s\n%s", rc, cmd, out.c_str());
+            goto done;
+        }
+
+        n = snprintf(md, sizeof md, "%s.md", base.c_str());
+        if (n < 0 || (size_t)n >= sizeof md) {
+            SetErr(ERR, "Markdown file name too long", "%s", base.c_str());
+            goto done;
+        }
+        paths += std::string(" \"") + md + "\"";
     }
 
-    rc = Shell(cmd, out);
-    if (rc != 0) {
-        SetErr(ERR, "Markdown conversion failed", "exit code %d\n%s\n%s", rc, cmd, out.c_str());
-        goto done;
-    }
-
-    n = snprintf(md, sizeof md, "%s.md", base.c_str());
-    if (n < 0 || (size_t)n >= sizeof md) {
-        SetErr(ERR, "Markdown file name too long", "%s", base.c_str());
-        goto done;
-    }
-
-    // --- stage both files ---
-    n = snprintf(cmd, sizeof cmd, "git add -- \"%s\" \"%s\"", CurrentFile, md);
+    // Stage the paths belonging to this document.
+    n = snprintf(cmd, sizeof cmd, "git --literal-pathspecs add -- %s", paths.c_str());
     if (n < 0 || (size_t)n >= sizeof cmd) {
         SetErr(ERR, "git add command too long", "%s", CurrentFile);
         goto done;
@@ -236,7 +265,7 @@ void SYW::Save()
     }
 
     // --- anything new to commit?  (git diff --cached --quiet: 0 = no, 1 = yes, else error) ---
-    n = snprintf(cmd, sizeof cmd, "git diff --cached --quiet -- \"%s\" \"%s\"", CurrentFile, md);
+    n = snprintf(cmd, sizeof cmd, "git --literal-pathspecs diff --cached --quiet -- %s", paths.c_str());
     if (n < 0 || (size_t)n >= sizeof cmd) {
         SetErr(ERR, "git diff command too long", "%s", CurrentFile);
         goto done;
@@ -253,7 +282,7 @@ void SYW::Save()
     if (msg.empty()) goto refresh;
 
     // The message goes through a file (git commit -F) so quotes etc. need no shell escaping.
-    n = snprintf(cmd, sizeof cmd, "git commit -F \"%s\" -- \"%s\" \"%s\"", msgfile, CurrentFile, md);
+    n = snprintf(cmd, sizeof cmd, "git --literal-pathspecs commit -F \"%s\" -- %s", msgfile, paths.c_str());
     if (n < 0 || (size_t)n >= sizeof cmd) {
         SetErr(ERR, "git commit command too long", "%s", CurrentFile);
         goto done;
@@ -302,7 +331,7 @@ done:
  */
 void SYW::Exit()
 {
-    Save();
+    if (!online) Save();
     EditorPID = 0;
     Quit();
 }
@@ -596,7 +625,6 @@ const ConfigKey ConfigKeys[] = {
     { "git_server",  &SYW::git_server  },
     { "git_user",    &SYW::git_user    },
     { "git_repo",    &SYW::git_repo    },     // per document: only the per-document file writes it
-    { "editor",      &SYW::editor      },
     { "to_Markdown", &SYW::to_Markdown },
 };
 const char* const DiffLevelNames[] = { "Word", "Line", "Paragraph" };   // index == SYW::diffLevel
@@ -704,6 +732,17 @@ bool SYW::ReadConfigFile(const char* path)
         this->*(ConfigKeys[k].member) = text;
     }
 
+    if (HasKey(xd, "editor")) {
+        online = xd.XPath<bool>("/SYW/editor[@online='1']");
+        if (online) {
+            browser = xd.XPath<std::string>("string(/SYW/editor/browser)");
+            link = xd.XPath<std::string>("string(/SYW/editor/link)");
+            exportName = xd.XPath<std::string>("string(/SYW/editor/name/@value)");
+        } else {
+            editor = KeyText(xd, "editor");
+        }
+    }
+
     if (HasKey(xd, "diffLevel")) {
         const std::string text = KeyText(xd, "diffLevel");
         diffLevel level;
@@ -764,6 +803,14 @@ bool SYW::WriteConfigFile(const char* path, bool document)
         }
         ++nstr;
     }
+    names[nstr] = "editor";
+    if (online) {
+        el[nstr] = "<editor online=\"1\"><browser>" + XmlEscape(browser) + "</browser><link>"
+                 + XmlEscape(link) + "</link><name value=\"" + XmlEscape(exportName) + "\"/></editor>";
+    } else {
+        el[nstr] = "<editor>" + XmlEscape(editor) + "</editor>";
+    }
+    ++nstr;
     names[nstr] = "diffLevel";
     el[nstr] = std::string("<diffLevel>") + DiffLevelNames[DiffLevel] + "</diffLevel>";
     names[nstr + 1] = "auto_push";

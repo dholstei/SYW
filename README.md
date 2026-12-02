@@ -2,7 +2,8 @@
 
 SYW records how a document evolved, not just how it ended. You edit a normal DOCX in your usual editor;
 every time you save, SYW exports Markdown with pandoc and commits both files to git, so the history becomes
-part of the work. The idea and goals are in [SYW.md](SYW.md). This README covers the **code**.
+part of the work. With an online editor, each Markdown download becomes a checkpoint in the same Git history.
+The idea and goals are in [SYW.md](SYW.md). This README covers the **code**.
 
 ```
  editor (LibreOffice)  --save-->  DOCX  --pandoc-->  Markdown  --git add / commit-->  history
@@ -121,7 +122,7 @@ you open a document, run `git rev-parse --absolute-git-dir` in the **document's 
 An `<editor>` or `<to_Markdown>` entry in that directory's `.syw.xml` overrides the corresponding
 user default.
 
-### Runtime requirements on both platforms
+### Desktop editor runtime requirements on both platforms
 
 - the **document must be inside a git repository** (a new repo with no commits is fine; the first save
   makes the initial commit),
@@ -130,6 +131,40 @@ user default.
 
 SYW changes the process **current directory** to the document's directory on open, and runs all git and
 pandoc commands there.
+
+### Online editors (Markdown exports)
+
+Use **File > Open Online Repository...** to select a local Git repository. The command-line
+equivalent is `SYW --repo <directory>`. The repository can be empty (`git init`).
+With online editing selected in the user defaults, **File > Open** also opens a folder picker.
+
+Set the online editor under **File > Configure** before opening the repository, or put the
+following settings in `.syw.xml` inside the directory reported by `git rev-parse --absolute-git-dir`:
+
+```xml
+<SYW>
+    <editor online="1">
+        <browser>google-chrome --new-window "%s"</browser>
+        <link>https://docs.google.com/document/d/YOUR_DOCUMENT_ID/edit</link>
+        <name value="Proposal"/>
+    </editor>
+    <to_Markdown/>
+</SYW>
+```
+
+Use the document's full URL (escape `&` as `&amp;` in XML) and the actual download basename
+without `.md`. An empty `<browser/>` opens the system browser on Windows or Linux. A custom
+browser command takes the URL as a separate `%s` argument, e.g. `xdg-open "%s"` on Linux.
+
+Choose **File > Download > Markdown (.md)** in Google Docs, or use another editor's Markdown
+export. Each completed download is a checkpoint. Save it in the Downloads directory shown by
+SYW. For a Chromebook running SYW in Linux, create a Downloads folder under **Linux files** if needed
+and choose that folder in Chrome.
+
+On opening the session, SYW deletes old downloads named `Proposal.md` or `Proposal (1).md`,
+`Proposal (2).md`, etc. Each new matching export replaces `Proposal.md` in the repository.
+A changed snapshot gets the usual commit prompt, history, diff, and configured push behavior.
+Only the Markdown file is staged. Use **File > Quit** to end the session; the browser can stay open.
 
 ## How it works
 
@@ -151,7 +186,7 @@ editor saves  ->  QFileSystemWatcher  ->  500 ms debounce  ->  Save()
 editor exits / window closes  ->  Exit(): final Save(), then Quit()
 ```
 
-Only the DOCX and its Markdown file are committed; other staged files are left alone. **Nothing is pushed.**
+Only the DOCX and its Markdown file are committed; other staged files are left alone. Push behavior follows the [Auto push](#auto-push) setting.
 
 ### Viewing a snapshot
 
@@ -189,7 +224,7 @@ missing and never overwrites what is there), and in the Configure dialog it is e
 "This document only" is chosen. If it is empty, the repository's directory name is used.
 
 Missing elements keep their value, unknown elements are ignored (and survive a save), `diffLevel` is
-`Word`, `Line` or `Paragraph` (case-insensitive). A broken file is reported and the previous values stay in force.
+`Word`, `Line` or `Paragraph` (case-insensitive). SYW reports a broken configuration before starting an editing session.
 **File > Configure...** (`MainWindow::configure()`) edits the values and calls `SYW::SaveConfig(scope)`,
 which writes all of them to the chosen file: an existing file is updated element by element with
 `XmlNode::parse()` / `AddChild()`, a new one is built with `XmlDoc(std::string)` and `Save(path)`. Saving as a default
