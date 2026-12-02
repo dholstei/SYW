@@ -31,7 +31,7 @@ git config --global user.name "Alex Rivera"
 git config --global user.email "alex@institution.example"
 ```
 
-**NOTE:** The repo may be shared as ZIP files without a need for live sharing, the writer may ZIP up and share the containing git repo where the whole document history is stored.
+**NOTE:** The repo may be shared as ZIP files without a need for live sharing, the writer may ZIP up and share the containing git repo where the whole document history is stored.  Live sharing can be implemented for any existing git repo without loss of data or history.
 
 # Shared SYW, *Optional*
 
