@@ -11,6 +11,8 @@ The idea and goals are in [SYW.md](SYW.md). This README covers the **code**.
                                    +------------- SYW watches, prompts, shows log <----+
 ```
 
+For Git client installation and a school Git server where teachers can review revisions, see [INSTALL.md](INSTALL.md).
+
 ## Layout
 
 | File | Role |

@@ -1,0 +1,194 @@
+# Install Git and share SYW revisions with a teacher
+
+SYW records revisions in a local Git repository on the writer's computer. To share
+them, the writer pushes that repository to a school server. The teacher clones it
+once, then pulls new revisions as they arrive. Writers can keep recording revisions
+offline and push when they reconnect.
+
+The example uses an Ubuntu server running OpenSSH and Gitolite. Student `alex` can
+push to `writing/alex-proposal`. Teacher `ms-lee` can read its entire history.
+Replace `git.school.example` with a hostname reachable from the client machines.
+
+## 1. Install Git on each client
+
+| Client | Installation |
+| --- | --- |
+| Windows 11 x64 | In PowerShell, run `winget install --source winget --exact --id Git.Git`. Open **Git Bash** for the remaining client commands. Restart SYW so it picks up Git on its PATH. |
+| Debian or Ubuntu | Run `sudo apt update && sudo apt install git openssh-client`. This also applies inside a Chromebook's Linux development environment when the school enables it. |
+| Fedora or CentOS Stream | Run `sudo dnf install git openssh-clients`. |
+
+In each person's own OS account, verify the installation and set the name and email
+that should appear on their commits. On a shared OS login, run the two configuration
+commands inside each person's repository and omit `--global`.
+
+```sh
+git --version
+ssh -V
+git config --global user.name "Alex Rivera"
+git config --global user.email "alex@school.example"
+```
+
+## 2. Create a personal SSH key on each client
+
+The administrator, student, and teacher each run these commands on their own machine.
+Use a distinct key filename for the school. If this file already exists and is the
+intended school key, reuse its public half. Enter a passphrase when creating a key.
+
+```sh
+mkdir -p ~/.ssh
+ssh-keygen -t ed25519 -f ~/.ssh/id_ed25519_syw -C "alex@school.example"
+cat ~/.ssh/id_ed25519_syw.pub
+```
+
+Send the **single line from the `.pub` file** to the school Git administrator.
+The file without `.pub` is the private key and stays on the machine that created it.
+In `~/.ssh/config`, add this entry so Git selects the school key for this server.
+
+```sshconfig
+Host git.school.example
+    User git
+    IdentityFile ~/.ssh/id_ed25519_syw
+    IdentitiesOnly yes
+```
+
+SYW launches Git without a terminal. Unlock the key before starting SYW. If the
+desktop already provides an SSH agent, run just the second command. Otherwise use
+both commands and start SYW from that same terminal or Git Bash session so it inherits the agent.
+
+```sh
+eval "$(ssh-agent -s)"
+ssh-add ~/.ssh/id_ed25519_syw
+```
+
+## 3. Set up the school Git server
+
+On a fresh Ubuntu server, the administrator installs Git, OpenSSH, and Gitolite.
+Leave the Gitolite package's administrator-key prompt empty for the explicit setup
+below. Allow the school clients to reach the server on TCP port 22 over the school
+network or VPN.
+
+```sh
+sudo apt update
+sudo apt install git openssh-server gitolite3
+sudo ssh-keygen -A
+sudo systemctl enable --now ssh
+ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub -E sha256
+```
+
+**This is the server's SSH host key.** OpenSSH normally creates it at installation.
+`ssh-keygen -A` generates any missing default host keys. To display the public key
+itself, run `cat /etc/ssh/ssh_host_ed25519_key.pub`. Give clients the SHA256
+fingerprint through a trusted school channel. They should match it to the ED25519
+fingerprint shown on their first SSH connection before accepting it.
+
+Copy the administrator's **client public key** to the server as `admin.pub` in the
+current directory. Create a dedicated service account and initialize Gitolite with
+that key. Gitolite uses the basename `admin` as the administrator's identity.
+
+```sh
+sudo useradd --system --user-group --create-home --home-dir /home/git --shell /bin/bash git
+sudo install -o git -g git -m 0644 admin.pub /home/git/admin.pub
+sudo -iu git gitolite setup -pk /home/git/admin.pub
+```
+
+## 4. Grant the writer and teacher access
+
+Back on the **administrator's client**, verify the host fingerprint on first contact.
+Gitolite should greet the administrator as `admin`.
+
+```sh
+ssh -T git@git.school.example info
+git clone git@git.school.example:gitolite-admin.git
+cd gitolite-admin
+```
+
+Save Alex's public key as `keydir/alex.pub` and the teacher's as `keydir/ms-lee.pub`.
+Append this stanza to `conf/gitolite.conf`, keeping the existing administrator entry.
+
+```text
+repo writing/alex-proposal
+    RW = alex
+    R  = ms-lee
+```
+
+```sh
+git add conf/gitolite.conf keydir/alex.pub keydir/ms-lee.pub
+git commit -m "Give Alex a writing repository and Ms. Lee review access"
+git push
+```
+
+That push creates the bare repository and applies its permissions. For another
+student, add their public key and a separate repository stanza. Each teacher can
+clone the repositories that list their Gitolite identity.
+
+## 5. Push from SYW and review as the teacher
+
+**On the student's client**, start in the writing folder. For a new folder, run
+`git init -b main`. For an existing SYW project, keep its history and check
+`git remote -v`. If it has no remote, connect the school repository once:
+
+```sh
+git remote add origin git@git.school.example:writing/alex-proposal.git
+git ls-remote origin
+```
+
+A successful `ls-remote` can print nothing while the server repository is empty.
+If `origin` already points to the school repository, use it as configured. If
+the project already pushes elsewhere and you want future SYW pushes for this branch
+to go to school, keep the existing remote and add the school under a separate name.
+After the branch has a commit, set its upstream once:
+
+```sh
+git remote add school git@git.school.example:writing/alex-proposal.git
+git push -u school HEAD
+```
+
+Open the document in SYW and save a revision with a comment. **File → Push** sends
+the current branch and sets its upstream on the first push. With **Auto push**
+enabled, saving a revision also pushes it. SYW uses the configured remote directly.
+Run `git branch -vv` to see which remote branch it tracks.
+
+**On the teacher's client**, clone after the student's first push. Use the student's
+actual branch name if it differs from `main`.
+
+```sh
+git clone --branch main git@git.school.example:writing/alex-proposal.git alex-review
+cd alex-review
+git log -1 --format=%B
+```
+
+For the next review, run `git pull --ff-only` in `alex-review`. To see how the
+latest revision changed a document, run `git log -p -1 -- Proposal.md`, substituting
+the document's filename. The teacher can review the exported Markdown and comments
+without an account in the student's online editor.
+
+## If the school uses HTTPS (SSL/TLS)
+
+The SSH server above is ready to use after step 5. A school that also hosts an
+**HTTPS Git endpoint** needs a TLS certificate for its DNS name. The HTTPS service
+presents this certificate to clients. The Git service handles user authentication
+and repository permissions separately.
+
+For a school-issued certificate, run the following with OpenSSL 3 in a new, private
+directory on the HTTPS server. Substitute the real hostname in both places.
+
+```sh
+umask 077
+openssl req -new -newkey rsa:3072 -noenc \
+    -keyout git-server.key -out git-server.csr \
+    -subj "/CN=git.school.example" -addext "subjectAltName=DNS:git.school.example"
+openssl req -in git-server.csr -noout -pubkey > git-server-public.pem
+```
+
+`git-server-public.pem` is the requested TLS public key. Send `git-server.csr` to
+the school's certificate authority for signing. Keep `git-server.key` on the server.
+Install the issued certificate and its chain alongside the matching private key in
+the HTTPS service or reverse proxy. For a private CA, school IT distributes the CA
+root to the clients' Git trust store. Use the HTTPS clone URL supplied by that service.
+
+## References
+
+- [Git for Windows installation](https://git-scm.com/install/windows)
+- [Ubuntu OpenSSH server setup](https://ubuntu.com/server/docs/how-to/security/openssh-server/)
+- [Ubuntu Gitolite setup and repository permissions](https://ubuntu.com/server/docs/how-to/backups/install-gitolite/)
+- [OpenSSL certificate request and public key options](https://docs.openssl.org/3.5/man1/openssl-req/)
