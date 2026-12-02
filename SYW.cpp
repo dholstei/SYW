@@ -13,6 +13,8 @@
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
+#include <sstream>
+#include <utility>
 
 #include <QApplication>
 #include <QMessageBox>
@@ -344,8 +346,8 @@ void SYW::Exit()
  *  3. `git for-each-ref refs/heads` - local branch names (none = a repository with no commits yet).
  *  4. Per branch, `git log <branch> -n LogLimit --name-status` - the commits and the files each changed.
  *
- * The log is requested with a fixed header line per commit (`@hash|date|author|subject`) followed by
- * `status<TAB>path` lines, and parsed with strtok() and sscanf(). Results are collected in temporaries
+ * NUL-terminated header fields preserve arbitrary newlines in commit messages. Each header is
+ * followed by Git's `status<TAB>path` lines. Results are collected in temporaries
  * and swapped into the members only when every step succeeded, so a failure never leaves a half-filled
  * list. `core.quotepath=off` keeps non-ASCII file names readable.
  */
@@ -355,7 +357,7 @@ bool SYW::RefreshLog()
     std::vector<std::string> names;
     std::vector<GitBranch> branches;
     std::vector<char> buf;
-    char cmd[8192], hash[64], date[32], author[256], subject[1024], status[16], path[4096];
+    char cmd[8192];
     char* line;
     int rc, n;
     size_t i;
@@ -412,7 +414,7 @@ bool SYW::RefreshLog()
 
         n = snprintf(cmd, sizeof cmd,
                      "git -c core.quotepath=off log \"%s\" -n %d --name-status --date=short "
-                     "--pretty=format:\"@%%h|%%ad|%%an|%%s\" --",
+                     "--pretty=format:\"@%%h%%x00%%ad%%x00%%an%%x00%%s%%x00%%B%%x00\" --",
                      b.name.c_str(), LogLimit);
         if (n < 0 || (size_t)n >= sizeof cmd) {
             SetErr(ERR, "git log command too long", "%s", b.name.c_str());
@@ -424,35 +426,29 @@ bool SYW::RefreshLog()
             return false;
         }
 
-        buf.assign(log.begin(), log.end());
-        buf.push_back('\0');
-        for (line = strtok(buf.data(), "\n"); line; line = strtok(nullptr, "\n")) {
-            n = (int)strlen(line);
-            if (n > 0 && line[n - 1] == '\r') line[n - 1] = '\0';
-            if (line[0] == '\0') continue;
-
-            if (line[0] == '@') {                       // @hash|date|author|subject
-                GitCommit c;
-                subject[0] = '\0';
-                n = sscanf(line + 1, "%63[^|]|%31[^|]|%255[^|]|%1023[^\n]", hash, date, author, subject);
-                if (n < 3) {
-                    SetErr(WARN, "Unrecognised git log line", "%s", line);
+        std::istringstream records(log);
+        std::string row;
+        while (records.peek() != std::char_traits<char>::eof()) {
+            if (records.peek() == '@') {
+                records.get();
+                GitCommit commit;
+                if (!std::getline(records, commit.hash, '\0') || !std::getline(records, commit.date, '\0')
+                    || !std::getline(records, commit.author, '\0') || !std::getline(records, commit.subject, '\0')
+                    || !std::getline(records, commit.message, '\0')) {
+                    SetErr(ERR, "Incomplete git log entry", "%s", b.name.c_str());
+                    return false;
+                }
+                b.commits.push_back(std::move(commit));
+            } else {
+                std::getline(records, row);
+                if (!row.empty() && row.back() == '\r') row.pop_back();
+                if (row.empty()) continue;
+                const auto tab = row.find('\t');
+                if (b.commits.empty() || tab == std::string::npos) {
+                    SetErr(WARN, "Unrecognised git log line", "%s", row.c_str());
                     continue;
                 }
-                c.hash = hash;
-                c.date = date;
-                c.author = author;
-                c.subject = subject;
-                b.commits.push_back(c);
-            } else if (!b.commits.empty()) {            // status<TAB>path
-                GitFile f;
-                if (sscanf(line, "%15[^\t]\t%4095[^\n]", status, path) != 2) {
-                    SetErr(WARN, "Unrecognised git log line", "%s", line);
-                    continue;
-                }
-                f.status = status;
-                f.path = path;
-                b.commits.back().files.push_back(f);
+                b.commits.back().files.push_back({row.substr(0, tab), row.substr(tab + 1)});
             }
         }
         branches.push_back(b);

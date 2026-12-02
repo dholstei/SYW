@@ -134,7 +134,7 @@ pandoc commands there.
 
 ### Online editors (Markdown exports)
 
-Use **File > Open Online Repository...** to select a local Git repository. The command-line
+Use **File > Open Online Document** to select a local Git repository. The command-line
 equivalent is `SYW --repo <directory>`. The repository can be empty (`git init`).
 With online editing selected in the user defaults, **File > Open** also opens a folder picker.
 
@@ -189,6 +189,8 @@ editor exits / window closes  ->  Exit(): final Save(), then Quit()
 Only the DOCX and its Markdown file are committed; other staged files are left alone. Push behavior follows the [Auto push](#auto-push) setting.
 
 ### Viewing a snapshot
+
+The revision row shows Git's single-line subject. Hover over the row to read the full commit message, including line breaks and blank lines between paragraphs.
 
 Select a single `.md` file in the tree (a commit's file node) and choose **View > Document** (or double-click
 it). `SYW::FileAtCommit(hash, path, content)` runs `git show <hash>:<path>` and `MainWindow::viewDocument()`

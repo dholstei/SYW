@@ -51,7 +51,8 @@ struct GitCommit
     std::string hash;       ///< Abbreviated commit hash.
     std::string date;       ///< Author date, `YYYY-MM-DD`.
     std::string author;     ///< Author name.
-    std::string subject;    ///< First line of the commit message.
+    std::string subject;    ///< Single-line subject as formatted by Git (%s).
+    std::string message;    ///< Full commit message (%B), including paragraph breaks.
     std::vector<GitFile> files;     ///< Files changed (nominally the DOCX and the MD file).
 };
 

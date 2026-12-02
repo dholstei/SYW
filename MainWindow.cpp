@@ -253,8 +253,8 @@ void MainWindow::buildMenu()
     open->setShortcut(QKeySequence::Open);
     connect(open, &QAction::triggered, this, [this]() { syw.Open(); });
 
-    QAction* openRepo = file->addAction("Open Online &Repository...");
-    connect(openRepo, &QAction::triggered, this, [this]() {
+    QAction* openOnline = file->addAction("Open Online &Document");
+    connect(openOnline, &QAction::triggered, this, [this]() {
         const QString repo = QFileDialog::getExistingDirectory(this, "Open online document repository");
         if (!repo.isEmpty()) syw.Open(repo.toStdString(), true);
     });
@@ -582,6 +582,12 @@ void MainWindow::showTree()
             ci->setText(0, hash + "  " + QString::fromUtf8(c.subject.c_str()));
             ci->setText(1, QString::fromUtf8(c.date.c_str()));
             ci->setText(2, QString::fromUtf8(c.author.c_str()));
+            QString message = QString::fromStdString(c.message);
+            if (message.endsWith('\n')) message.chop(1);  // Git's terminating newline
+            if (!message.isEmpty()) {
+                const QString tip = "<div style='white-space:pre-wrap'>" + message.toHtmlEscaped() + "</div>";
+                for (int column = 0; column < tree->columnCount(); ++column) ci->setToolTip(column, tip);
+            }
             ci->setData(0, Qt::UserRole, ckey);
             ci->setData(0, Qt::UserRole + 1, KindCommit);
 
