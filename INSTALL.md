@@ -1,20 +1,23 @@
-# Install Git and share SYW revisions with a teacher
+
+# Install Git and optionally share SYW revisions with a reviewer
 
 SYW records revisions in a local Git repository on the writer's computer. To share
-them, the writer pushes that repository to a school server. The teacher clones it
+them, the writer pushes that repository to an institution's server. The reviewer clones it
 once, then pulls new revisions as they arrive. Writers can keep recording revisions
 offline and push when they reconnect.
 
-The example uses an Ubuntu server running OpenSSH and Gitolite. Student `alex` can
-push to `writing/alex-proposal`. Teacher `ms-lee` can read its entire history.
-Replace `git.school.example` with a hostname reachable from the client machines.
+The example uses an Ubuntu server running OpenSSH and Gitolite. Writer `alex` can
+push to `writing/alex-proposal`. Reviewer `ms-lee` can read its entire history.
+Replace `git.institution.example` with a hostname reachable from the client machines.
 
-## 1. Install Git on each client
+# Required, minimum SYW dependency
+
+## Install Git on each client ()
 
 | Client | Installation |
 | --- | --- |
 | Windows 11 x64 | In PowerShell, run `winget install --source winget --exact --id Git.Git`. Open **Git Bash** for the remaining client commands. Restart SYW so it picks up Git on its PATH. |
-| Debian or Ubuntu | Run `sudo apt update && sudo apt install git openssh-client`. This also applies inside a Chromebook's Linux development environment when the school enables it. |
+| Debian or Ubuntu | Run `sudo apt update && sudo apt install git openssh-client`. This also applies inside a Chromebook's Linux development environment when the institution enables it. |
 | Fedora or CentOS Stream | Run `sudo dnf install git openssh-clients`. |
 
 In each person's own OS account, verify the installation and set the name and email
@@ -25,27 +28,31 @@ commands inside each person's repository and omit `--global`.
 git --version
 ssh -V
 git config --global user.name "Alex Rivera"
-git config --global user.email "alex@school.example"
+git config --global user.email "alex@institution.example"
 ```
 
-## 2. Create a personal SSH key on each client
+**NOTE:** The repo may be shared as ZIP files without a need for live sharing, the writer may ZIP up and share the containing git repo where the whole document history is stored.
 
-The administrator, student, and teacher each run these commands on their own machine.
-Use a distinct key filename for the school. If this file already exists and is the
-intended school key, reuse its public half. Enter a passphrase when creating a key.
+# Shared SYW, *Optional*
+
+## Create a personal SSH key on each client (sharing through existing Git server, eg: [GitHub](https://github.com/))
+
+The administrator, writer, and reviewer each run these commands on their own machine.
+Use a distinct key filename for the institution. If this file already exists and is the
+intended institution key, reuse its public half. Enter a passphrase when creating a key.
 
 ```sh
 mkdir -p ~/.ssh
-ssh-keygen -t ed25519 -f ~/.ssh/id_ed25519_syw -C "alex@school.example"
+ssh-keygen -t ed25519 -f ~/.ssh/id_ed25519_syw -C "alex@institution.example"
 cat ~/.ssh/id_ed25519_syw.pub
 ```
 
-Send the **single line from the `.pub` file** to the school Git administrator.
+Send the **single line from the `.pub` file** to the institution Git administrator.
 The file without `.pub` is the private key and stays on the machine that created it.
-In `~/.ssh/config`, add this entry so Git selects the school key for this server.
+In `~/.ssh/config`, add this entry so Git selects the institution key for this server.
 
 ```sshconfig
-Host git.school.example
+Host git.institution.example
     User git
     IdentityFile ~/.ssh/id_ed25519_syw
     IdentitiesOnly yes
@@ -60,11 +67,11 @@ eval "$(ssh-agent -s)"
 ssh-add ~/.ssh/id_ed25519_syw
 ```
 
-## 3. Set up the school Git server
+## Set up Git server (sharing through new, institutional Git server)
 
 On a fresh Ubuntu server, the administrator installs Git, OpenSSH, and Gitolite.
 Leave the Gitolite package's administrator-key prompt empty for the explicit setup
-below. Allow the school clients to reach the server on TCP port 22 over the school
+below. Allow the institution clients to reach the server on TCP port 22 over the institution
 network or VPN.
 
 ```sh
@@ -78,7 +85,7 @@ ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub -E sha256
 **This is the server's SSH host key.** OpenSSH normally creates it at installation.
 `ssh-keygen -A` generates any missing default host keys. To display the public key
 itself, run `cat /etc/ssh/ssh_host_ed25519_key.pub`. Give clients the SHA256
-fingerprint through a trusted school channel. They should match it to the ED25519
+fingerprint through a trusted institution channel. They should match it to the ED25519
 fingerprint shown on their first SSH connection before accepting it.
 
 Copy the administrator's **client public key** to the server as `admin.pub` in the
@@ -91,18 +98,18 @@ sudo install -o git -g git -m 0644 admin.pub /home/git/admin.pub
 sudo -iu git gitolite setup -pk /home/git/admin.pub
 ```
 
-## 4. Grant the writer and teacher access
+## Grant the writer and reviewer access
 
 Back on the **administrator's client**, verify the host fingerprint on first contact.
 Gitolite should greet the administrator as `admin`.
 
 ```sh
-ssh -T git@git.school.example info
-git clone git@git.school.example:gitolite-admin.git
+ssh -T git@git.institution.example info
+git clone git@git.institution.example:gitolite-admin.git
 cd gitolite-admin
 ```
 
-Save Alex's public key as `keydir/alex.pub` and the teacher's as `keydir/ms-lee.pub`.
+Save Alex's public key as `keydir/alex.pub` and the reviewer's as `keydir/ms-lee.pub`.
 Append this stanza to `conf/gitolite.conf`, keeping the existing administrator entry.
 
 ```text
@@ -118,29 +125,29 @@ git push
 ```
 
 That push creates the bare repository and applies its permissions. For another
-student, add their public key and a separate repository stanza. Each teacher can
+writer, add their public key and a separate repository stanza. Each reviewer can
 clone the repositories that list their Gitolite identity.
 
-## 5. Push from SYW and review as the teacher
+## Push from SYW and review as the reviewer
 
-**On the student's client**, start in the writing folder. For a new folder, run
+**On the writer's client**, start in the writing folder. For a new folder, run
 `git init -b main`. For an existing SYW project, keep its history and check
-`git remote -v`. If it has no remote, connect the school repository once:
+`git remote -v`. If it has no remote, connect the institution repository once:
 
 ```sh
-git remote add origin git@git.school.example:writing/alex-proposal.git
+git remote add origin git@git.institution.example:writing/alex-proposal.git
 git ls-remote origin
 ```
 
 A successful `ls-remote` can print nothing while the server repository is empty.
-If `origin` already points to the school repository, use it as configured. If
+If `origin` already points to the institution repository, use it as configured. If
 the project already pushes elsewhere and you want future SYW pushes for this branch
-to go to school, keep the existing remote and add the school under a separate name.
+to go to institution, keep the existing remote and add the institution under a separate name.
 After the branch has a commit, set its upstream once:
 
 ```sh
-git remote add school git@git.school.example:writing/alex-proposal.git
-git push -u school HEAD
+git remote add institution git@git.institution.example:writing/alex-proposal.git
+git push -u institution HEAD
 ```
 
 Open the document in SYW and save a revision with a comment. **File → Push** sends
@@ -148,42 +155,42 @@ the current branch and sets its upstream on the first push. With **Auto push**
 enabled, saving a revision also pushes it. SYW uses the configured remote directly.
 Run `git branch -vv` to see which remote branch it tracks.
 
-**On the teacher's client**, clone after the student's first push. Use the student's
+**On the reviewer's client**, clone after the writer's first push. Use the writer's
 actual branch name if it differs from `main`.
 
 ```sh
-git clone --branch main git@git.school.example:writing/alex-proposal.git alex-review
+git clone --branch main git@git.institution.example:writing/alex-proposal.git alex-review
 cd alex-review
 git log -1 --format=%B
 ```
 
 For the next review, run `git pull --ff-only` in `alex-review`. To see how the
 latest revision changed a document, run `git log -p -1 -- Proposal.md`, substituting
-the document's filename. The teacher can review the exported Markdown and comments
-without an account in the student's online editor.
+the document's filename. The reviewer can review the exported Markdown and comments
+without an account in the writer's online editor.
 
-## If the school uses HTTPS (SSL/TLS)
+## If the institution uses HTTPS (SSL/TLS)
 
-The SSH server above is ready to use after step 5. A school that also hosts an
+The SSH server above is ready to use after step 5. A institution that also hosts an
 **HTTPS Git endpoint** needs a TLS certificate for its DNS name. The HTTPS service
 presents this certificate to clients. The Git service handles user authentication
 and repository permissions separately.
 
-For a school-issued certificate, run the following with OpenSSL 3 in a new, private
+For an institution-issued certificate, run the following with OpenSSL 3 in a new, private
 directory on the HTTPS server. Substitute the real hostname in both places.
 
 ```sh
 umask 077
 openssl req -new -newkey rsa:3072 -noenc \
     -keyout git-server.key -out git-server.csr \
-    -subj "/CN=git.school.example" -addext "subjectAltName=DNS:git.school.example"
+    -subj "/CN=git.institution.example" -addext "subjectAltName=DNS:git.institution.example"
 openssl req -in git-server.csr -noout -pubkey > git-server-public.pem
 ```
 
 `git-server-public.pem` is the requested TLS public key. Send `git-server.csr` to
-the school's certificate authority for signing. Keep `git-server.key` on the server.
+the institution's certificate authority for signing. Keep `git-server.key` on the server.
 Install the issued certificate and its chain alongside the matching private key in
-the HTTPS service or reverse proxy. For a private CA, school IT distributes the CA
+the HTTPS service or reverse proxy. For a private CA, institution IT distributes the CA
 root to the clients' Git trust store. Use the HTTPS clone URL supplied by that service.
 
 ## References
