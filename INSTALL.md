@@ -12,7 +12,7 @@ Replace `git.institution.example` with a hostname reachable from the client mach
 
 # Required, minimum SYW dependency
 
-## Install Git on each client ()
+## Install Git on each client
 
 | Client | Installation |
 | --- | --- |
