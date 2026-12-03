@@ -14,9 +14,13 @@ Replace `git.institution.example` with a hostname reachable from the client mach
 
 ## Install Git on each client
 
+SYW itself does not run `git`: it reads and writes the repository with the libgit2 library built into it.
+The Git command line is still needed for the one-time setup below (user name and e-mail, keys, remotes) and is
+the tool of choice for anything SYW does not do (merging, pulling).
+
 | Client | Installation |
 | --- | --- |
-| Windows 11 x64 | In PowerShell, run `winget install --source winget --exact --id Git.Git`. Open **Git Bash** for the remaining client commands. Restart SYW so it picks up Git on its PATH. |
+| Windows 11 x64 | In PowerShell, run `winget install --source winget --exact --id Git.Git`. Open **Git Bash** for the remaining client commands. |
 | Debian or Ubuntu | Run `sudo apt update && sudo apt install git openssh-client`. This also applies inside a Chromebook's Linux development environment when the institution enables it. |
 | Fedora or CentOS Stream | Run `sudo dnf install git openssh-clients`. |
 
@@ -58,9 +62,12 @@ Host git.institution.example
     IdentitiesOnly yes
 ```
 
-SYW launches Git without a terminal. Unlock the key before starting SYW. If the
-desktop already provides an SSH agent, run just the second command. Otherwise use
-both commands and start SYW from that same terminal or Git Bash session so it inherits the agent.
+SYW signs in through the SSH agent: libgit2 does not read `~/.ssh/config`, so `IdentityFile` above is
+for the Git command line only, and a key with a passphrase works in SYW only once the agent holds it
+(without an agent SYW also tries `~/.ssh/id_ed25519`, `id_ecdsa` and `id_rsa` if they have no passphrase).
+Unlock the key before starting SYW. If the desktop already provides an SSH agent, run just the second
+command. Otherwise use both commands and start SYW from that same terminal or Git Bash session so it
+inherits the agent.
 
 ```sh
 eval "$(ssh-agent -s)"

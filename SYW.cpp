@@ -2,19 +2,23 @@
  * @file SYW.cpp
  * @brief SYW core implementation and the Qt application entry point (main()).
  *
- * The API is documented in SYW.h; the comments here describe how each part is implemented.
+ * The API is documented in SYW.h; the comments here describe how each part is implemented. All git
+ * operations (history, commit, push, file snapshots) use libgit2: no git executable, no shell.
  */
 #include "SYW.h"
 #include "MainWindow.h"
 #include "XmlCls.h"       // configuration files (libxml2 wrapper); kept out of the header
+
+#include <git2.h>         // every git operation; kept out of the header (SYW.h forward-declares the handles)
 
 #include <cctype>
 #include <cerrno>
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
-#include <sstream>
+#include <ctime>
 #include <utility>
+#include <algorithm>
 
 #include <QApplication>
 #include <QMessageBox>
@@ -52,9 +56,6 @@ int main(int argc, char** argv) {
     // Build Qt infrastructure and initialize the application
     QApplication app(argc, argv);
 
-    // git runs without a terminal: fail with a message instead of waiting for a password nobody can type.
-    qputenv("GIT_TERMINAL_PROMPT", "0");
-
     // Qt app: errors become a popup
     Error::Publisher = [](const Error& e) {
         QMessageBox::Icon icon = QMessageBox::Information;
@@ -84,12 +85,15 @@ int main(int argc, char** argv) {
     return app.exec();
 }
 
+/// @details libgit2 is reference counted: each session holds one init, released by the destructor.
 SYW::SYW(/* args */)
 {
+    GitInit = git_libgit2_init();
 }
 
 SYW::~SYW()
 {
+    if (GitInit >= 0) git_libgit2_shutdown();
 }
 
 /**
@@ -212,25 +216,23 @@ done:
 }
 
 /**
- * @details Uses `goto refresh` (skip committing, still refresh the log) and `goto done` (stop, report).
- * The commit message is written to `syw-commit-msg.tmp` in the current directory and passed with
- * `git commit -F`, which avoids shell escaping of quotes and newlines; the file is removed afterwards,
- * also on failure. Exit codes from `git diff --cached --quiet`: 0 = nothing to commit, 1 = changes,
- * anything else = error. After a successful commit and the log refresh, Push() runs if @ref auto_push is on
- * and a repo is associated (@ref git_repo set, or a remote exists).
+ * @details Uses `goto done` (stop, report). The only shell call left is the @ref to_Markdown conversion;
+ * staging and committing are done by CommitFiles() with libgit2 (it also asks for the commit message, and
+ * only when something changed). After a successful commit and the log refresh, Push() runs if @ref auto_push
+ * is on and a repo is associated (@ref git_repo set, or a remote exists).
  */
 void SYW::Save()
 {
-    std::string base, out, msg, paths;
-    char cmd[8192], md[4096], msgfile[] = "syw-commit-msg.tmp";
-    int n, rc, werr;
+    std::string base, out;
+    std::vector<std::string> files;
+    char cmd[8192], md[4096];
+    int n, rc;
     bool committed = false;
-    FILE* fp;
 
     if (CurrentFile[0] == '\0') return;
     err = Error();
 
-    paths = std::string("\"") + CurrentFile + "\"";
+    files.push_back(CurrentFile);
     if (!online) {
         // --- DOCX -> Markdown ---
         base = BasePath(CurrentFile);
@@ -251,67 +253,12 @@ void SYW::Save()
             SetErr(ERR, "Markdown file name too long", "%s", base.c_str());
             goto done;
         }
-        paths += std::string(" \"") + md + "\"";
+        files.push_back(md);
     }
 
-    // Stage the paths belonging to this document.
-    n = snprintf(cmd, sizeof cmd, "git --literal-pathspecs add -- %s", paths.c_str());
-    if (n < 0 || (size_t)n >= sizeof cmd) {
-        SetErr(ERR, "git add command too long", "%s", CurrentFile);
-        goto done;
-    }
-    rc = Shell(cmd, out);
-    if (rc != 0) {
-        SetErr(ERR, "git add failed", "exit code %d\n%s\n%s", rc, cmd, out.c_str());
-        goto done;
-    }
+    // --- git add + git commit -- <files> (libgit2) ---
+    if (!CommitFiles(files, committed)) goto done;
 
-    // --- anything new to commit?  (git diff --cached --quiet: 0 = no, 1 = yes, else error) ---
-    n = snprintf(cmd, sizeof cmd, "git --literal-pathspecs diff --cached --quiet -- %s", paths.c_str());
-    if (n < 0 || (size_t)n >= sizeof cmd) {
-        SetErr(ERR, "git diff command too long", "%s", CurrentFile);
-        goto done;
-    }
-    rc = Shell(cmd, out);
-    if (rc == 0) goto refresh;                  // unchanged, nothing to commit
-    if (rc != 1) {
-        SetErr(ERR, "git diff failed", "exit code %d\n%s\n%s", rc, cmd, out.c_str());
-        goto done;
-    }
-
-    // --- commit message (empty = the author declined; the files stay staged for next time) ---
-    msg = GetCommitMessage();
-    if (msg.empty()) goto refresh;
-
-    // The message goes through a file (git commit -F) so quotes etc. need no shell escaping.
-    n = snprintf(cmd, sizeof cmd, "git --literal-pathspecs commit -F \"%s\" -- %s", msgfile, paths.c_str());
-    if (n < 0 || (size_t)n >= sizeof cmd) {
-        SetErr(ERR, "git commit command too long", "%s", CurrentFile);
-        goto done;
-    }
-    fp = fopen(msgfile, "wb");
-    if (!fp) {
-        SetErr(ERR, "Cannot create the commit message file", "%s: %s", msgfile, strerror(errno));
-        goto done;
-    }
-    werr = 0;
-    if (fwrite(msg.c_str(), 1, msg.size(), fp) != msg.size()) werr = errno ? errno : EIO;
-    if (fclose(fp) != 0 && !werr) werr = errno ? errno : EIO;
-    if (werr) {
-        remove(msgfile);
-        SetErr(ERR, "Cannot write the commit message file", "%s: %s", msgfile, strerror(werr));
-        goto done;
-    }
-
-    rc = Shell(cmd, out);
-    remove(msgfile);
-    if (rc != 0) {      // e.g. user.name / user.email not configured
-        SetErr(ERR, "git commit failed", "exit code %d\n%s\n%s", rc, cmd, out.c_str());
-        goto done;
-    }
-    committed = true;
-
-refresh:
     RefreshLog();   // sets err itself on failure
 
     // Auto push: only for a document with an associated repo (git_repo set, or a remote exists), so a document
@@ -336,253 +283,6 @@ void SYW::Exit()
     if (!online) Save();
     EditorPID = 0;
     Quit();
-}
-
-/**
- * @details Runs, in the current directory:
- *  1. `git rev-parse --show-toplevel` - repository root. Distinguishes "could not run git" (exit code -1)
- *     from "not a repository" (any other non-zero code, with git's own message in `err.data`).
- *  2. `git symbolic-ref --short -q HEAD` - current branch (exit code 1 = detached HEAD).
- *  3. `git for-each-ref refs/heads` - local branch names (none = a repository with no commits yet).
- *  4. Per branch, `git log <branch> -n LogLimit --name-status` - the commits and the files each changed.
- *
- * NUL-terminated header fields preserve arbitrary newlines in commit messages. Each header is
- * followed by Git's `status<TAB>path` lines. Results are collected in temporaries
- * and swapped into the members only when every step succeeded, so a failure never leaves a half-filled
- * list. `core.quotepath=off` keeps non-ASCII file names readable.
- */
-bool SYW::RefreshLog()
-{
-    std::string top, cur, refs, log;
-    std::vector<std::string> names;
-    std::vector<GitBranch> branches;
-    std::vector<char> buf;
-    char cmd[8192];
-    char* line;
-    int rc, n;
-    size_t i;
-
-    // 1. repository root
-    rc = Shell("git rev-parse --show-toplevel", top);
-    if (rc < 0) {
-        SetErr(ERR, "Could not run git", "%s", top.c_str());
-        return false;
-    }
-    if (rc != 0) {
-        SetErr(ERR, "Not in a git repository", "%s\n%s", CurrentFile, top.c_str());
-        return false;
-    }
-    while (!top.empty() && (top.back() == '\n' || top.back() == '\r')) top.pop_back();
-
-    // 2. current branch (exit code 1: detached HEAD)
-    rc = Shell("git symbolic-ref --short -q HEAD", cur);
-    if (rc == 0) {
-        while (!cur.empty() && (cur.back() == '\n' || cur.back() == '\r')) cur.pop_back();
-    } else if (rc == 1) {
-        cur.clear();
-    } else {
-        SetErr(ERR, "git symbolic-ref failed", "exit code %d\n%s", rc, cur.c_str());
-        return false;
-    }
-
-    // 3. local branches
-    rc = Shell("git for-each-ref --format=\"%(refname:short)\" refs/heads", refs);
-    if (rc != 0) {
-        SetErr(ERR, "git for-each-ref failed", "exit code %d\n%s", rc, refs.c_str());
-        return false;
-    }
-    buf.assign(refs.begin(), refs.end());
-    buf.push_back('\0');
-    for (line = strtok(buf.data(), "\n"); line; line = strtok(nullptr, "\n")) {
-        n = (int)strlen(line);
-        if (n > 0 && line[n - 1] == '\r') line[n - 1] = '\0';
-        if (line[0] == '\0') continue;
-        if (strchr(line, '"')) {
-            SetErr(WARN, "Skipping a branch with an unsupported name", "%s", line);
-            continue;
-        }
-        names.push_back(line);
-    }
-    for (i = 0; i < names.size(); ++i)          // current branch first
-        if (names[i] == cur) { std::swap(names[0], names[i]); break; }
-
-    // 4. commits and files of each branch
-    for (i = 0; i < names.size(); ++i) {
-        GitBranch b;
-        b.name = names[i];
-        b.current = (b.name == cur);
-
-        n = snprintf(cmd, sizeof cmd,
-                     "git -c core.quotepath=off log \"%s\" -n %d --name-status --date=short "
-                     "--pretty=format:\"@%%h%%x00%%ad%%x00%%an%%x00%%s%%x00%%B%%x00\" --",
-                     b.name.c_str(), LogLimit);
-        if (n < 0 || (size_t)n >= sizeof cmd) {
-            SetErr(ERR, "git log command too long", "%s", b.name.c_str());
-            return false;
-        }
-        rc = Shell(cmd, log);
-        if (rc != 0) {
-            SetErr(ERR, "git log failed", "branch %s, exit code %d\n%s", b.name.c_str(), rc, log.c_str());
-            return false;
-        }
-
-        std::istringstream records(log);
-        std::string row;
-        while (records.peek() != std::char_traits<char>::eof()) {
-            if (records.peek() == '@') {
-                records.get();
-                GitCommit commit;
-                if (!std::getline(records, commit.hash, '\0') || !std::getline(records, commit.date, '\0')
-                    || !std::getline(records, commit.author, '\0') || !std::getline(records, commit.subject, '\0')
-                    || !std::getline(records, commit.message, '\0')) {
-                    SetErr(ERR, "Incomplete git log entry", "%s", b.name.c_str());
-                    return false;
-                }
-                b.commits.push_back(std::move(commit));
-            } else {
-                std::getline(records, row);
-                if (!row.empty() && row.back() == '\r') row.pop_back();
-                if (row.empty()) continue;
-                const auto tab = row.find('\t');
-                if (b.commits.empty() || tab == std::string::npos) {
-                    SetErr(WARN, "Unrecognised git log line", "%s", row.c_str());
-                    continue;
-                }
-                b.commits.back().files.push_back({row.substr(0, tab), row.substr(tab + 1)});
-            }
-        }
-        branches.push_back(b);
-    }
-
-    Branches.swap(branches);
-    RepoRoot = top;
-    CurrentBranch = cur;
-    return true;
-}
-
-/**
- * @details The arguments end up inside a double-quoted command line, so they are validated first: the hash
- * must be 1-64 hexadecimal digits, the path non-empty and free of `"` and `\`. `git show` output (which
- * the Shell hook merges with stderr) is returned in `content` on success; on failure it is the error text
- * and goes into `err.data` instead. Uses `goto done` like the other operations so `err` is published once.
- */
-bool SYW::FileAtCommit(const std::string& hash, const std::string& path, std::string& content)
-{
-    char cmd[8192];
-    size_t i;
-    int n, rc;
-    bool ok = false;
-
-    err = Error();
-    content.clear();
-
-    if (hash.empty() || hash.size() > 64) {
-        SetErr(ERR, "Invalid commit hash", "\"%s\"", hash.c_str());
-        goto done;
-    }
-    for (i = 0; i < hash.size(); ++i) {
-        if (!isxdigit((unsigned char)hash[i])) {
-            SetErr(ERR, "Invalid commit hash", "\"%s\"", hash.c_str());
-            goto done;
-        }
-    }
-    if (path.empty() || path.find_first_of("\"\\") != std::string::npos) {
-        SetErr(ERR, "Unsupported file path", "\"%s\"", path.c_str());
-        goto done;
-    }
-
-    n = snprintf(cmd, sizeof cmd, "git show \"%s:%s\"", hash.c_str(), path.c_str());
-    if (n < 0 || (size_t)n >= sizeof cmd) {
-        SetErr(ERR, "git show command too long", "%s:%s", hash.c_str(), path.c_str());
-        goto done;
-    }
-
-    rc = Shell(cmd, content);
-    if (rc != 0) {
-        SetErr(ERR, rc < 0 ? "Could not run git show" : "git show failed", "exit code %d\n%s\n%s",
-               rc, cmd, content.c_str());
-        content.clear();
-        goto done;
-    }
-    ok = true;
-
-done:
-    MSG_ERR(err);
-    return ok;
-}
-
-/// True if `s` is 1-64 hexadecimal digits (a git object name, or an abbreviation of one).
-static bool IsHexHash(const std::string& s)
-{
-    size_t i;
-
-    if (s.empty() || s.size() > 64) return false;
-    for (i = 0; i < s.size(); ++i)
-        if (!isxdigit((unsigned char)s[i])) return false;
-    return true;
-}
-
-/**
- * @details Reads the committer timestamp of each commit with `git log -1 --format=%ct <hash>` (parsed with
- * sscanf) and compares them. Commits made in the same second are ordered by ancestry instead:
- * `git merge-base --is-ancestor <b> <a>` exits 0 if `b` is an ancestor of `a` (so `b` is older) and 1 if not;
- * any other exit code is an error. Commits on unrelated branches are ordered by time alone.
- */
-bool SYW::OrderCommits(const std::string& a, const std::string& b, bool& bIsOlder)
-{
-    const std::string* hash[2] = { &a, &b };
-    long long when[2] = { 0, 0 };
-    std::string out;
-    char cmd[512];
-    int i, n, rc;
-    bool ok = false;
-
-    err = Error();
-    bIsOlder = false;
-
-    for (i = 0; i < 2; ++i) {
-        if (!IsHexHash(*hash[i])) {
-            SetErr(ERR, "Invalid commit hash", "\"%s\"", hash[i]->c_str());
-            goto done;
-        }
-        n = snprintf(cmd, sizeof cmd, "git log -1 --format=%%ct %s", hash[i]->c_str());
-        if (n < 0 || (size_t)n >= sizeof cmd) {
-            SetErr(ERR, "git log command too long", "%s", hash[i]->c_str());
-            goto done;
-        }
-        rc = Shell(cmd, out);
-        if (rc != 0) {
-            SetErr(ERR, rc < 0 ? "Could not run git log" : "git log failed", "exit code %d\n%s\n%s",
-                   rc, cmd, out.c_str());
-            goto done;
-        }
-        if (sscanf(out.c_str(), "%lld", &when[i]) != 1) {
-            SetErr(ERR, "Unexpected git log output", "%s\n%s", cmd, out.c_str());
-            goto done;
-        }
-    }
-
-    if (when[0] == when[1] && a != b) {
-        n = snprintf(cmd, sizeof cmd, "git merge-base --is-ancestor %s %s", b.c_str(), a.c_str());
-        if (n < 0 || (size_t)n >= sizeof cmd) {
-            SetErr(ERR, "git merge-base command too long", "%s %s", a.c_str(), b.c_str());
-            goto done;
-        }
-        rc = Shell(cmd, out);
-        if (rc != 0 && rc != 1) {
-            SetErr(ERR, rc < 0 ? "Could not run git merge-base" : "git merge-base failed",
-                   "exit code %d\n%s\n%s", rc, cmd, out.c_str());
-            goto done;
-        }
-        bIsOlder = (rc == 0);
-    } else {
-        bIsOlder = when[1] < when[0];
-    }
-    ok = true;
-
-done:
-    MSG_ERR(err);
-    return ok;
 }
 
 /**
@@ -902,31 +602,20 @@ done:
 }
 
 /**
- * @details `git rev-parse --absolute-git-dir` gives the real git directory (also for worktrees and
- * submodules, where `.git` is a file); the configuration file is `.syw.xml` inside it, so it is never part
- * of a commit.
+ * @details GitDir() gives the real git directory (also for worktrees and submodules, where `.git` is a
+ * file); the configuration file is `.syw.xml` inside it, so it is never part of a commit.
  */
 bool SYW::LoadDocConfig()
 {
-    std::string out;
-    char dir[4096];
+    std::string dir;
     FILE* fp;
-    int rc;
     bool ok = false;
 
     err = Error();
     DocConfigPath.clear();
 
-    rc = Shell("git rev-parse --absolute-git-dir", out);
-    if (rc != 0) {
-        SetErr(ERR, rc < 0 ? "Could not run git rev-parse" : "git rev-parse failed", "exit code %d\n%s", rc, out.c_str());
-        goto done;
-    }
-    if (sscanf(out.c_str(), "%4095[^\r\n]", dir) != 1) {
-        SetErr(ERR, "Unexpected git rev-parse output", "%s", out.c_str());
-        goto done;
-    }
-    DocConfigPath = std::string(dir) + "/.syw.xml";
+    if (!GitDir(dir)) goto done;
+    DocConfigPath = dir + "/.syw.xml";
 
     fp = fopen(DocConfigPath.c_str(), "rb");
     if (fp) {
@@ -960,21 +649,851 @@ done:
 }
 
 // ---------------------------------------------------------------------------------------------------
+// Git (libgit2)
+//
+// The repository is opened from the current directory (searching upwards, like git) at the start of each
+// operation and closed at its end. Every libgit2 object is declared at the top of its function as nullptr
+// and freed at `done:`. Failures record the libgit2 return code and git_error_last()'s message in `data`.
+// ---------------------------------------------------------------------------------------------------
+
+namespace {
+
+#ifdef _WIN32
+#define strncasecmp _strnicmp
+#endif
+
+/// libgit2's message for the most recent failure on this thread; never null.
+const char* GitMsg()
+{
+    const git_error* e = git_error_last();
+    return (e && e->message && e->message[0]) ? e->message : "no message from libgit2";
+}
+
+/// True if `s` is 1-64 hexadecimal digits (a git object name, or an abbreviation of one).
+bool IsHexHash(const std::string& s)
+{
+    size_t i;
+
+    if (s.empty() || s.size() > 64) return false;
+    for (i = 0; i < s.size(); ++i)
+        if (!isxdigit((unsigned char)s[i])) return false;
+    return true;
+}
+
+} // namespace
+
+/// Open the repository containing the current directory. Sets `err` on failure.
+bool SYW::OpenRepo(git_repository** repo)
+{
+    int rc;
+
+    *repo = nullptr;
+    if (GitInit < 0) {
+        SetErr(ERR, "libgit2 could not be initialised", "git_libgit2_init() returned %d", GitInit);
+        return false;
+    }
+    rc = git_repository_open_ext(repo, ".", 0, nullptr);
+    if (rc == GIT_ENOTFOUND) {
+        SetErr(ERR, "Not in a git repository", "%s\n%s", CurrentFile, GitMsg());
+        return false;
+    }
+    if (rc < 0) {
+        SetErr(ERR, "Cannot open the git repository", "%s\nlibgit2 error %d: %s", CurrentFile, rc, GitMsg());
+        *repo = nullptr;
+        return false;
+    }
+    return true;
+}
+
+/// Look up a commit from a (possibly abbreviated) hexadecimal hash. Sets `err` on failure.
+bool SYW::LookupCommit(git_repository* repo, const std::string& hash, git_commit** commit)
+{
+    git_object* obj = nullptr;
+    git_object* peeled = nullptr;
+    int rc;
+    bool ok = false;
+
+    *commit = nullptr;
+    if (!IsHexHash(hash)) {
+        SetErr(ERR, "Invalid commit hash", "\"%s\"", hash.c_str());
+        return false;
+    }
+    rc = git_revparse_single(&obj, repo, hash.c_str());
+    if (rc < 0) {
+        SetErr(ERR, rc == GIT_EAMBIGUOUS ? "Ambiguous commit hash" : "Unknown commit",
+                 "%s\nlibgit2 error %d: %s", hash.c_str(), rc, GitMsg());
+        goto done;
+    }
+    rc = git_object_peel(&peeled, obj, GIT_OBJECT_COMMIT);
+    if (rc < 0) {
+        SetErr(ERR, "Not a commit", "%s\nlibgit2 error %d: %s", hash.c_str(), rc, GitMsg());
+        goto done;
+    }
+    *commit = (git_commit*)peeled;
+    peeled = nullptr;
+    ok = true;
+
+done:
+    git_object_free(peeled);
+    git_object_free(obj);
+    return ok;
+}
+
+/// Hash, date, author, subject and message of `c`, formatted like `git log --date=short %h %ad %an %s %B`.
+bool SYW::DescribeCommit(git_commit* c, GitCommit& gc)
+{
+    git_buf shortId = GIT_BUF_INIT;
+    const git_signature* author;
+    const char* text;
+    struct tm* tm;
+    time_t when;
+    char date[32];
+    int rc;
+    bool ok = false;
+
+    rc = git_object_short_id(&shortId, (const git_object*)c);
+    if (rc < 0 || !shortId.ptr) {
+        SetErr(ERR, "Cannot abbreviate a commit hash", "%s\nlibgit2 error %d: %s",
+                 git_oid_tostr_s(git_commit_id(c)), rc, GitMsg());
+        goto done;
+    }
+    gc.hash = shortId.ptr;
+
+    author = git_commit_author(c);
+    if (!author) {
+        SetErr(ERR, "Commit has no author", "%s", gc.hash.c_str());
+        goto done;
+    }
+    // --date=short shows the date in the author's own time zone.
+    when = (time_t)(author->when.time + (git_time_t)author->when.offset * 60);
+    tm = gmtime(&when);
+    if (!tm || strftime(date, sizeof date, "%Y-%m-%d", tm) == 0) {
+        SetErr(ERR, "Cannot format a commit date", "%s: %lld", gc.hash.c_str(), (long long)author->when.time);
+        goto done;
+    }
+    gc.date = date;
+    gc.author = author->name ? author->name : "";
+
+    text = git_commit_summary(c);           // %s: first paragraph, lines joined with spaces
+    if (!text) {
+        SetErr(ERR, "Cannot read a commit subject", "%s\n%s", gc.hash.c_str(), GitMsg());
+        goto done;
+    }
+    gc.subject = text;
+    text = git_commit_message(c);           // %B
+    gc.message = text ? text : "";
+    ok = true;
+
+done:
+    git_buf_dispose(&shortId);
+    return ok;
+}
+
+/**
+ * Files changed by `c`, like `git log --name-status`: compared with the first parent (with the empty tree
+ * for a root commit), renames detected (`R086<TAB>old<TAB>new` split as status `R086`, path `old<TAB>new`).
+ * Merge commits list no files, as in plain `git log`.
+ */
+bool SYW::ChangedFiles(git_repository* repo, git_commit* c, std::vector<GitFile>& files)
+{
+    git_commit* parent = nullptr;
+    git_tree* tree = nullptr;
+    git_tree* parentTree = nullptr;
+    git_diff* diff = nullptr;
+    git_diff_options opts;
+    git_diff_find_options find;
+    const git_diff_delta* d;
+    char status[16];
+    size_t i, n;
+    int rc;
+    bool ok = false;
+
+    if (git_commit_parentcount(c) > 1) return true;
+
+    rc = git_commit_tree(&tree, c);
+    if (rc < 0) {
+        SetErr(ERR, "Cannot read a commit tree", "%s\nlibgit2 error %d: %s", git_oid_tostr_s(git_commit_id(c)), rc, GitMsg());
+        goto done;
+    }
+    if (git_commit_parentcount(c) == 1) {
+        rc = git_commit_parent(&parent, c, 0);
+        if (rc == 0) rc = git_commit_tree(&parentTree, parent);
+        if (rc < 0) {
+            SetErr(ERR, "Cannot read a parent commit", "%s\nlibgit2 error %d: %s", git_oid_tostr_s(git_commit_id(c)), rc, GitMsg());
+            goto done;
+        }
+    }
+
+    rc = git_diff_options_init(&opts, GIT_DIFF_OPTIONS_VERSION);
+    if (rc == 0) rc = git_diff_tree_to_tree(&diff, repo, parentTree, tree, &opts);
+    if (rc == 0) rc = git_diff_find_options_init(&find, GIT_DIFF_FIND_OPTIONS_VERSION);
+    if (rc == 0) {
+        find.flags = GIT_DIFF_FIND_RENAMES;     // git's default since 2.9 (diff.renames=true)
+        rc = git_diff_find_similar(diff, &find);
+    }
+    if (rc < 0) {
+        SetErr(ERR, "Cannot list the files of a commit", "%s\nlibgit2 error %d: %s", git_oid_tostr_s(git_commit_id(c)), rc, GitMsg());
+        goto done;
+    }
+
+    n = git_diff_num_deltas(diff);
+    for (i = 0; i < n; ++i) {
+        d = git_diff_get_delta(diff, i);
+        if (!d) continue;
+        GitFile f;
+        if (d->status == GIT_DELTA_RENAMED || d->status == GIT_DELTA_COPIED) {
+            snprintf(status, sizeof status, "%c%03u", git_diff_status_char(d->status), (unsigned)d->similarity);
+            f.path = std::string(d->old_file.path ? d->old_file.path : "") + "\t" + (d->new_file.path ? d->new_file.path : "");
+        } else {
+            snprintf(status, sizeof status, "%c", git_diff_status_char(d->status));
+            const char* p = (d->status == GIT_DELTA_DELETED) ? d->old_file.path : d->new_file.path;
+            f.path = p ? p : "";
+        }
+        f.status = status;
+        files.push_back(std::move(f));
+    }
+    ok = true;
+
+done:
+    git_diff_free(diff);
+    git_tree_free(parentTree);
+    git_tree_free(tree);
+    git_commit_free(parent);
+    return ok;
+}
+
+/// At most @ref LogLimit commits of local branch `branch`, newest first (`git log <branch> -n <LogLimit>`).
+bool SYW::BranchLog(git_repository* repo, const std::string& branch, std::vector<GitCommit>& commits)
+{
+    git_revwalk* walk = nullptr;
+    git_commit* c = nullptr;
+    git_oid oid;
+    char refname[1024];
+    int rc = 0, n, count = 0;
+    bool ok = false;
+
+    n = snprintf(refname, sizeof refname, "refs/heads/%s", branch.c_str());
+    if (n < 0 || (size_t)n >= sizeof refname) {
+        SetErr(ERR, "Branch name too long", "%s", branch.c_str());
+        goto done;
+    }
+    rc = git_revwalk_new(&walk, repo);
+    if (rc == 0) rc = git_revwalk_sorting(walk, GIT_SORT_TOPOLOGICAL | GIT_SORT_TIME);   // newest first, children before parents
+    if (rc == 0) rc = git_revwalk_push_ref(walk, refname);
+    if (rc < 0) {
+        SetErr(ERR, "Cannot read the history of a branch", "%s\nlibgit2 error %d: %s", refname, rc, GitMsg());
+        goto done;
+    }
+
+    while (count < LogLimit && (rc = git_revwalk_next(&oid, walk)) == 0) {
+        rc = git_commit_lookup(&c, repo, &oid);
+        if (rc < 0) {
+            SetErr(ERR, "Cannot read a commit", "%s: %s\nlibgit2 error %d: %s", refname, git_oid_tostr_s(&oid), rc, GitMsg());
+            goto done;
+        }
+        GitCommit gc;
+        if (!DescribeCommit(c, gc) || !ChangedFiles(repo, c, gc.files)) goto done;
+        commits.push_back(std::move(gc));
+        git_commit_free(c);
+        c = nullptr;
+        ++count;
+    }
+    if (rc < 0 && rc != GIT_ITEROVER) {
+        SetErr(ERR, "Cannot walk the history of a branch", "%s\nlibgit2 error %d: %s", refname, rc, GitMsg());
+        goto done;
+    }
+    ok = true;
+
+done:
+    git_commit_free(c);
+    git_revwalk_free(walk);
+    return ok;
+}
+
+/**
+ * libgit2 credential callback (`payload` is the SYW object): SSH agent, then `~/.ssh` key files without
+ * passphrase, for SSH; the @ref GetCredentials hook, at most 3 times, for HTTPS. Giving up returns
+ * GIT_EUSER with the reason in @ref PushWhy.
+ */
+int SYW::CredentialCallback(git_credential** out, const char* url, const char* userFromUrl, unsigned int allowed, void* payload)
+{
+    static const char* const keys[] = { "id_ed25519", "id_ecdsa", "id_rsa" };
+    SYW& s = *(SYW*)payload;
+    const char* sshUser = (userFromUrl && *userFromUrl) ? userFromUrl : "git";
+    char priv[4096], pub[4200];
+    FILE* fp;
+    int n;
+
+    if (allowed & GIT_CREDENTIAL_USERNAME)              // SSH asks for the user name first
+        return git_credential_username_new(out, sshUser);
+
+    if (allowed & GIT_CREDENTIAL_SSH_KEY) {
+        if (s.PushSshTries == 0) {
+            ++s.PushSshTries;
+            if (git_credential_ssh_key_from_agent(out, sshUser) == 0) return 0;
+        }
+        while (s.PushSshTries >= 1 && s.PushSshTries <= 3) {
+            const char* key = keys[s.PushSshTries - 1];
+            ++s.PushSshTries;
+            n = snprintf(priv, sizeof priv, "%s/.ssh/%s", s.HomeDir().c_str(), key);
+            if (n < 0 || (size_t)n >= sizeof priv) continue;
+            fp = fopen(priv, "rb");
+            if (!fp) continue;
+            fclose(fp);
+            snprintf(pub, sizeof pub, "%s.pub", priv);
+            fp = fopen(pub, "rb");
+            if (fp) fclose(fp);
+            if (git_credential_ssh_key_new(out, sshUser, fp ? pub : nullptr, priv, "") == 0) return 0;
+        }
+        s.PushWhy = "SSH: no key was accepted (tried the SSH agent, then ~/.ssh/id_ed25519, id_ecdsa and id_rsa "
+                    "without passphrase). Unlock your key in an SSH agent before starting SYW.";
+        return GIT_EUSER;
+    }
+
+    if (allowed & GIT_CREDENTIAL_USERPASS_PLAINTEXT) {
+        if (s.PushHttpsTries >= 3) {
+            s.PushWhy = "HTTPS: the server rejected the credentials 3 times.";
+            s.CredUser.clear();
+            s.CredSecret.clear();
+            return GIT_EUSER;
+        }
+        if (s.PushHttpsTries > 0 || s.CredSecret.empty()) {     // nothing cached, or the cached set was rejected
+            std::string user = s.CredUser;
+            std::string secret;
+            if (user.empty()) user = (userFromUrl && *userFromUrl) ? userFromUrl : s.git_user;
+            s.CredSecret.clear();
+            if (!s.GetCredentials(url ? url : "", user, secret) || user.empty() || secret.empty()) {
+                s.PushWhy = "HTTPS: no credentials were given.";
+                return GIT_EUSER;
+            }
+            s.CredUser = user;
+            s.CredSecret = secret;
+        }
+        ++s.PushHttpsTries;
+        return git_credential_userpass_plaintext_new(out, s.CredUser.c_str(), s.CredSecret.c_str());
+    }
+
+    s.PushWhy = "The server asked for an authentication method SYW does not support.";
+    return GIT_EUSER;
+}
+
+/// libgit2 push callback, once per pushed ref: `status` is null when the server accepted it.
+int SYW::PushRefCallback(const char* refname, const char* status, void* payload)
+{
+    SYW& s = *(SYW*)payload;
+
+    if (status) s.PushRejected += std::string(refname ? refname : "?") + ": " + status + "\n";
+    return 0;
+}
+
+/// Push one refspec (`refs/heads/x:refs/heads/y`) to the named remote. Sets `err` on failure.
+bool SYW::PushRefspec(git_repository* repo, const char* remoteName, const std::string& refspec)
+{
+    git_remote* remote = nullptr;
+    git_push_options opts;
+    char* specs[1];
+    git_strarray arr;
+    const char* url;
+    int rc;
+    bool ok = false;
+
+    PushSshTries = PushHttpsTries = 0;
+    PushWhy.clear();
+    PushRejected.clear();
+    rc = git_remote_lookup(&remote, repo, remoteName);
+    if (rc < 0) {
+        SetErr(ERR, "Cannot find the git remote", "%s\nlibgit2 error %d: %s", remoteName, rc, GitMsg());
+        goto done;
+    }
+    url = git_remote_pushurl(remote);
+    if (!url) url = git_remote_url(remote);
+    if (!url) url = "(no URL)";
+
+    rc = git_push_options_init(&opts, GIT_PUSH_OPTIONS_VERSION);
+    if (rc < 0) {
+        SetErr(ERR, "Cannot prepare the push", "libgit2 error %d: %s", rc, GitMsg());
+        goto done;
+    }
+    opts.proxy_opts.type = GIT_PROXY_AUTO;          // like git: http.proxy, then HTTPS_PROXY / HTTP_PROXY
+    opts.callbacks.credentials = CredentialCallback;
+    opts.callbacks.push_update_reference = PushRefCallback;
+    opts.callbacks.payload = this;
+
+    specs[0] = (char*)refspec.c_str();
+    arr.strings = specs;
+    arr.count = 1;
+    rc = git_remote_push(remote, &arr, &opts);
+    if (rc < 0) {
+        if (!PushWhy.empty())
+            SetErr(ERR, "git push failed: not signed in", "%s %s\n%s", url, refspec.c_str(), PushWhy.c_str());
+        else
+            SetErr(ERR, "git push failed", "%s %s\nlibgit2 error %d: %s", url, refspec.c_str(), rc, GitMsg());
+        goto done;
+    }
+    if (!PushRejected.empty()) {
+        SetErr(ERR, "The git server refused the push", "%s\n%s(For \"non-fast-forward\": the server has commits "
+                 "that are not here; pull them first.)", url, PushRejected.c_str());
+        goto done;
+    }
+    ok = true;
+
+done:
+    git_remote_free(remote);
+    return ok;
+}
+
+// ---------------------------------------------------------------------------------------------------
+// History
+// ---------------------------------------------------------------------------------------------------
+
+/**
+ * @details
+ *  1. Opens the repository from the current directory; its working directory is the root (a bare
+ *     repository has none and is refused).
+ *  2. Reads `HEAD`: a symbolic ref to `refs/heads/<name>` gives the current branch, also when that branch
+ *     has no commits yet; anything else is a detached HEAD (empty name).
+ *  3. Lists local branches, sorted by name like `git for-each-ref`, current branch first.
+ *  4. Walks each branch (BranchLog()), newest first, at most @ref LogLimit commits.
+ *
+ * Results are collected in temporaries and swapped into the members only when every step succeeded.
+ */
+bool SYW::RefreshLog()
+{
+    git_repository* repo = nullptr;
+    git_reference* head = nullptr;
+    git_reference* ref = nullptr;
+    git_branch_iterator* it = nullptr;
+    git_branch_t type;
+    std::string top, cur;
+    std::vector<std::string> names;
+    std::vector<GitBranch> branches;
+    const char* name;
+    const char* target;
+    size_t i;
+    int rc;
+    bool ok = false;
+
+    if (!OpenRepo(&repo)) return false;
+
+    // 1. repository root
+    if (git_repository_is_bare(repo) || !git_repository_workdir(repo)) {
+        SetErr(ERR, "Bare repositories are not supported", "%s", git_repository_path(repo));
+        goto done;
+    }
+    top = git_repository_workdir(repo);
+    while (top.size() > 1 && top.back() == '/') top.pop_back();
+
+    // 2. current branch
+    rc = git_reference_lookup(&head, repo, "HEAD");
+    if (rc < 0) {
+        SetErr(ERR, "Cannot read HEAD", "%s\nlibgit2 error %d: %s", top.c_str(), rc, GitMsg());
+        goto done;
+    }
+    if (git_reference_type(head) == GIT_REFERENCE_SYMBOLIC) {
+        target = git_reference_symbolic_target(head);
+        if (target && strncmp(target, "refs/heads/", 11) == 0) cur = target + 11;
+    }
+
+    // 3. local branches
+    rc = git_branch_iterator_new(&it, repo, GIT_BRANCH_LOCAL);
+    if (rc < 0) {
+        SetErr(ERR, "Cannot list the branches", "%s\nlibgit2 error %d: %s", top.c_str(), rc, GitMsg());
+        goto done;
+    }
+    while ((rc = git_branch_next(&ref, &type, it)) == 0) {
+        rc = git_branch_name(&name, ref);
+        if (rc < 0 || !name) {
+            SetErr(ERR, "Cannot read a branch name", "%s\nlibgit2 error %d: %s",
+                   git_reference_name(ref) ? git_reference_name(ref) : "?", rc, GitMsg());
+            goto done;
+        }
+        names.push_back(name);
+        git_reference_free(ref);
+        ref = nullptr;
+    }
+    if (rc != GIT_ITEROVER) {
+        SetErr(ERR, "Cannot list the branches", "%s\nlibgit2 error %d: %s", top.c_str(), rc, GitMsg());
+        goto done;
+    }
+    std::sort(names.begin(), names.end());
+    for (i = 0; i < names.size(); ++i)          // current branch first
+        if (names[i] == cur) { std::swap(names[0], names[i]); break; }
+
+    // 4. commits and files of each branch
+    for (i = 0; i < names.size(); ++i) {
+        GitBranch b;
+        b.name = names[i];
+        b.current = (b.name == cur);
+        if (!BranchLog(repo, b.name, b.commits)) goto done;
+        branches.push_back(std::move(b));
+    }
+
+    Branches.swap(branches);
+    RepoRoot = top;
+    CurrentBranch = cur;
+    ok = true;
+
+done:
+    git_reference_free(ref);
+    git_branch_iterator_free(it);
+    git_reference_free(head);
+    git_repository_free(repo);
+    return ok;
+}
+
+/// @details Resolves the commit, walks its tree to `path` and returns the blob's bytes unchanged.
+bool SYW::FileAtCommit(const std::string& hash, const std::string& path, std::string& content)
+{
+    git_repository* repo = nullptr;
+    git_commit* commit = nullptr;
+    git_tree* tree = nullptr;
+    git_tree_entry* entry = nullptr;
+    git_blob* blob = nullptr;
+    const void* raw;
+    int rc;
+    bool ok = false;
+
+    err = Error();
+    content.clear();
+
+    if (!IsHexHash(hash)) {
+        SetErr(ERR, "Invalid commit hash", "\"%s\"", hash.c_str());
+        goto done;
+    }
+    if (path.empty()) {
+        SetErr(ERR, "No file path given", "commit %s", hash.c_str());
+        goto done;
+    }
+    if (!OpenRepo(&repo) || !LookupCommit(repo, hash, &commit)) goto done;
+
+    rc = git_commit_tree(&tree, commit);
+    if (rc < 0) {
+        SetErr(ERR, "Cannot read the commit tree", "%s\nlibgit2 error %d: %s", hash.c_str(), rc, GitMsg());
+        goto done;
+    }
+    rc = git_tree_entry_bypath(&entry, tree, path.c_str());
+    if (rc < 0) {
+        SetErr(ERR, rc == GIT_ENOTFOUND ? "The file is not in that commit" : "Cannot find the file in the commit",
+               "%s:%s\nlibgit2 error %d: %s", hash.c_str(), path.c_str(), rc, GitMsg());
+        goto done;
+    }
+    if (git_tree_entry_type(entry) != GIT_OBJECT_BLOB) {
+        SetErr(ERR, "Not a file in that commit", "%s:%s", hash.c_str(), path.c_str());
+        goto done;
+    }
+    rc = git_blob_lookup(&blob, repo, git_tree_entry_id(entry));
+    if (rc < 0) {
+        SetErr(ERR, "Cannot read the file from the repository", "%s:%s\nlibgit2 error %d: %s", hash.c_str(), path.c_str(), rc, GitMsg());
+        goto done;
+    }
+    raw = git_blob_rawcontent(blob);
+    if (raw) content.assign((const char*)raw, (size_t)git_blob_rawsize(blob));
+    ok = true;
+
+done:
+    git_blob_free(blob);
+    git_tree_entry_free(entry);
+    git_tree_free(tree);
+    git_commit_free(commit);
+    git_repository_free(repo);
+    MSG_ERR(err);
+    return ok;
+}
+
+/**
+ * @details Compares committer times. Commits made in the same second are ordered by ancestry: if `a`
+ * descends from `b`, `b` is older. Commits on unrelated branches are ordered by time alone.
+ */
+bool SYW::OrderCommits(const std::string& a, const std::string& b, bool& bIsOlder)
+{
+    git_repository* repo = nullptr;
+    git_commit* ca = nullptr;
+    git_commit* cb = nullptr;
+    git_time_t ta, tb;
+    int rc;
+    bool ok = false;
+
+    err = Error();
+    bIsOlder = false;
+
+    if (!OpenRepo(&repo) || !LookupCommit(repo, a, &ca) || !LookupCommit(repo, b, &cb)) goto done;
+
+    ta = git_commit_time(ca);
+    tb = git_commit_time(cb);
+    if (ta == tb && !git_oid_equal(git_commit_id(ca), git_commit_id(cb))) {
+        rc = git_graph_descendant_of(repo, git_commit_id(ca), git_commit_id(cb));
+        if (rc < 0) {
+            SetErr(ERR, "Cannot compare the commits' ancestry", "%s %s\nlibgit2 error %d: %s", a.c_str(), b.c_str(), rc, GitMsg());
+            goto done;
+        }
+        bIsOlder = (rc == 1);
+    } else {
+        bIsOlder = tb < ta;
+    }
+    ok = true;
+
+done:
+    git_commit_free(cb);
+    git_commit_free(ca);
+    git_repository_free(repo);
+    MSG_ERR(err);
+    return ok;
+}
+
+// ---------------------------------------------------------------------------------------------------
+// Commit
+// ---------------------------------------------------------------------------------------------------
+
+/**
+ * @details
+ *  1. Refuses a repository in the middle of a merge, rebase, cherry-pick etc. (git would too).
+ *  2. Makes each path relative to the repository root, both sides through the @ref CanonicalPath hook.
+ *  3. `git add`: adds each file to the index (a missing file is removed from it), writes the index.
+ *  4. `git diff --cached --quiet -- <files>`: HEAD's tree against the index, limited to the files
+ *     (literal paths, no wildcards). No difference: done, nothing to commit.
+ *  5. Asks @ref GetCommitMessage; cleans the message like `git commit -F` (git_message_prettify: trailing
+ *     white space, surrounding and repeated blank lines).
+ *  6. `-- <files>`: builds the commit's tree in a separate in-memory index, from HEAD's tree plus the
+ *     index entries of exactly these files, so other staged changes stay out of the commit.
+ *  7. Creates the commit on HEAD with author = committer = `user.name` / `user.email`.
+ *
+ * git hooks (`pre-commit` etc.) are not run: libgit2 does not run programs.
+ */
+bool SYW::CommitFiles(const std::vector<std::string>& files, bool& committed)
+{
+    git_repository* repo = nullptr;
+    git_index* index = nullptr;
+    git_index* only = nullptr;
+    git_reference* head = nullptr;
+    git_object* headObj = nullptr;
+    git_commit* parent = nullptr;
+    git_tree* headTree = nullptr;
+    git_tree* tree = nullptr;
+    git_diff* diff = nullptr;
+    git_signature* sig = nullptr;
+    git_buf clean = GIT_BUF_INIT;
+    git_diff_options opts;
+    git_oid treeId, commitId;
+    const git_index_entry* entry;
+    const git_commit* parents[1];
+    std::vector<std::string> rel;
+    std::vector<char*> specs;
+    std::string root, path, msg;
+    FILE* fp;
+    size_t i;
+    int rc, state;
+    bool ok = false;
+
+    committed = false;
+    if (files.empty()) return true;
+    if (!OpenRepo(&repo)) return false;
+
+    // 1. no commit in the middle of another operation
+    state = git_repository_state(repo);
+    if (state != GIT_REPOSITORY_STATE_NONE) {
+        SetErr(ERR, "The repository is in the middle of a merge, rebase or similar operation",
+               "git_repository_state() = %d. Finish or abort it with git first.", state);
+        goto done;
+    }
+    if (!git_repository_workdir(repo)) {
+        SetErr(ERR, "Bare repositories are not supported", "%s", git_repository_path(repo));
+        goto done;
+    }
+
+    // 2. paths relative to the repository root
+    root = git_repository_workdir(repo);
+    while (root.size() > 1 && root.back() == '/') root.pop_back();
+    root = CanonicalPath(root);
+    if (root.empty()) {
+        SetErr(ERR, "Cannot resolve the repository directory", "%s", git_repository_workdir(repo));
+        goto done;
+    }
+    if (root.back() != '/') root += '/';
+    for (i = 0; i < files.size(); ++i) {
+        path = CanonicalPath(files[i]);
+        if (path.empty()) {
+            SetErr(ERR, "Cannot resolve a file path", "%s", files[i].c_str());
+            goto done;
+        }
+#if defined(_WIN32) || defined(__APPLE__)       // case-insensitive file systems (Windows, macOS, iPadOS)
+        if (path.size() <= root.size() || strncasecmp(path.c_str(), root.c_str(), root.size()) != 0) {
+#else
+        if (path.size() <= root.size() || strncmp(path.c_str(), root.c_str(), root.size()) != 0) {
+#endif
+            SetErr(ERR, "The file is not inside the git repository", "%s\nrepository: %s", path.c_str(), root.c_str());
+            goto done;
+        }
+        rel.push_back(path.substr(root.size()));
+    }
+
+    // 3. git add
+    rc = git_repository_index(&index, repo);
+    if (rc < 0) {
+        SetErr(ERR, "Cannot open the git index", "%s\nlibgit2 error %d: %s", root.c_str(), rc, GitMsg());
+        goto done;
+    }
+    for (i = 0; i < rel.size(); ++i) {
+        fp = fopen(files[i].c_str(), "rb");
+        if (fp) {
+            fclose(fp);
+            rc = git_index_add_bypath(index, rel[i].c_str());
+        } else if (errno == ENOENT) {
+            rc = git_index_remove_bypath(index, rel[i].c_str());
+        } else {
+            SetErr(ERR, "Cannot read a file to commit", "%s: %s", files[i].c_str(), strerror(errno));
+            goto done;
+        }
+        if (rc < 0) {
+            SetErr(ERR, "git add failed", "%s\nlibgit2 error %d: %s", rel[i].c_str(), rc, GitMsg());
+            goto done;
+        }
+    }
+    rc = git_index_write(index);
+    if (rc < 0) {
+        SetErr(ERR, "Cannot write the git index", "%s\nlibgit2 error %d: %s", root.c_str(), rc, GitMsg());
+        goto done;
+    }
+
+    // HEAD: its commit and tree, or none at all on an unborn branch (first commit)
+    rc = git_repository_head(&head, repo);
+    if (rc == GIT_EUNBORNBRANCH || rc == GIT_ENOTFOUND) {
+        rc = 0;
+    } else if (rc == 0) {
+        rc = git_reference_peel(&headObj, head, GIT_OBJECT_COMMIT);
+        if (rc == 0) {
+            parent = (git_commit*)headObj;
+            headObj = nullptr;
+            rc = git_commit_tree(&headTree, parent);
+        }
+    }
+    if (rc < 0) {
+        SetErr(ERR, "Cannot read the HEAD commit", "%s\nlibgit2 error %d: %s", root.c_str(), rc, GitMsg());
+        goto done;
+    }
+
+    // 4. anything new to commit?
+    for (i = 0; i < rel.size(); ++i) specs.push_back((char*)rel[i].c_str());
+    rc = git_diff_options_init(&opts, GIT_DIFF_OPTIONS_VERSION);
+    if (rc == 0) {
+        opts.flags |= GIT_DIFF_DISABLE_PATHSPEC_MATCH;      // --literal-pathspecs
+        opts.pathspec.strings = specs.data();
+        opts.pathspec.count = specs.size();
+        rc = git_diff_tree_to_index(&diff, repo, headTree, index, &opts);
+    }
+    if (rc < 0) {
+        SetErr(ERR, "Cannot compare the index with HEAD", "%s\nlibgit2 error %d: %s", root.c_str(), rc, GitMsg());
+        goto done;
+    }
+    if (git_diff_num_deltas(diff) == 0) { ok = true; goto done; }   // unchanged
+
+    // 5. commit message (empty = the author declined; the files stay staged for next time)
+    msg = GetCommitMessage();
+    if (msg.empty()) { ok = true; goto done; }
+    rc = git_message_prettify(&clean, msg.c_str(), 0, '#');
+    if (rc < 0) {
+        SetErr(ERR, "Cannot clean up the commit message", "libgit2 error %d: %s", rc, GitMsg());
+        goto done;
+    }
+    if (!clean.ptr || !clean.ptr[0]) {
+        SetErr(ERR, "Empty commit message", "The message contained only white space; nothing was committed.");
+        goto done;
+    }
+
+    rc = git_signature_default(&sig, repo);
+    if (rc < 0) {
+        SetErr(ERR, rc == GIT_ENOTFOUND ? "git user.name / user.email are not set" : "Cannot determine the commit author",
+               "Set them, e.g. git config --global user.name \"Your Name\" and "
+               "git config --global user.email you@example.com\nlibgit2 error %d: %s", rc, GitMsg());
+        goto done;
+    }
+
+    // 6. the commit's tree: HEAD plus these files only
+    rc = git_index_new(&only);
+    if (rc == 0 && headTree) rc = git_index_read_tree(only, headTree);
+    if (rc < 0) {
+        SetErr(ERR, "Cannot prepare the commit tree", "libgit2 error %d: %s", rc, GitMsg());
+        goto done;
+    }
+    for (i = 0; i < rel.size(); ++i) {
+        entry = git_index_get_bypath(index, rel[i].c_str(), 0);
+        if (entry) rc = git_index_add(only, entry);
+        else if (git_index_get_bypath(only, rel[i].c_str(), 0)) rc = git_index_remove(only, rel[i].c_str(), 0);
+        else rc = 0;
+        if (rc < 0) {
+            SetErr(ERR, "Cannot prepare the commit tree", "%s\nlibgit2 error %d: %s", rel[i].c_str(), rc, GitMsg());
+            goto done;
+        }
+    }
+    rc = git_index_write_tree_to(&treeId, only, repo);
+    if (rc == 0) rc = git_tree_lookup(&tree, repo, &treeId);
+    if (rc < 0) {
+        SetErr(ERR, "Cannot write the commit tree", "%s\nlibgit2 error %d: %s", root.c_str(), rc, GitMsg());
+        goto done;
+    }
+
+    // 7. commit
+    parents[0] = parent;
+    rc = git_commit_create(&commitId, repo, "HEAD", sig, sig, nullptr, clean.ptr, tree, parent ? 1 : 0, parents);
+    if (rc < 0) {
+        SetErr(ERR, "git commit failed", "%s\nlibgit2 error %d: %s", root.c_str(), rc, GitMsg());
+        goto done;
+    }
+    committed = true;
+    ok = true;
+
+done:
+    git_buf_dispose(&clean);
+    git_signature_free(sig);
+    git_diff_free(diff);
+    git_tree_free(tree);
+    git_tree_free(headTree);
+    git_commit_free(parent);
+    git_object_free(headObj);
+    git_reference_free(head);
+    git_index_free(only);
+    git_index_free(index);
+    git_repository_free(repo);
+    return ok;
+}
+
+/// @details git_repository_path() is the real git directory, also for worktrees and submodules.
+bool SYW::GitDir(std::string& dir)
+{
+    git_repository* repo = nullptr;
+    const char* path;
+
+    dir.clear();
+    if (!OpenRepo(&repo)) return false;
+    path = git_repository_path(repo);
+    if (!path || !*path) {
+        SetErr(ERR, "Cannot find the git directory", "%s", CurrentFile);
+        git_repository_free(repo);
+        return false;
+    }
+    dir = path;
+    while (dir.size() > 1 && dir.back() == '/') dir.pop_back();
+    git_repository_free(repo);
+    return true;
+}
+
+// ---------------------------------------------------------------------------------------------------
 // git push
 // ---------------------------------------------------------------------------------------------------
 
 /**
- * @details The first line of `git status -sb` has the forms
- *   - `## main...origin/main [ahead 2, behind 1]` (upstream; the bracket is optional, `[gone]` = upstream deleted),
- *   - `## main` (no upstream),
- *   - `## No commits yet on main`, `## HEAD (no branch)`.
- * It is split with strstr() and sscanf(). Untracked files are ignored (`-uno`) to keep it fast.
+ * @details HEAD must be a branch with at least one commit. Its upstream comes from `branch.<name>.remote`
+ * and `.merge`; an upstream that is configured but whose remote-tracking ref is missing (`[gone]`) counts as
+ * none. Ahead/behind are counted against the remote-tracking ref, i.e. as of the last fetch.
  */
 bool SYW::UpstreamStatus(std::string& upstream, int& ahead, int& behind)
 {
-    std::string out;
-    char first[1024], up[512];
-    const char* p;
+    git_repository* repo = nullptr;
+    git_reference* head = nullptr;
+    git_reference* up = nullptr;
+    const git_oid* local;
+    const git_oid* remote;
+    const char* name;
+    size_t a = 0, b = 0;
     int rc;
     bool ok = false;
 
@@ -982,48 +1501,75 @@ bool SYW::UpstreamStatus(std::string& upstream, int& ahead, int& behind)
     ahead = behind = 0;
     err = Error();
 
-    rc = Shell("git status -sb -uno", out);
-    if (rc != 0) {
-        SetErr(ERR, rc < 0 ? "Could not run git status" : "git status failed", "exit code %d\n%s", rc, out.c_str());
-        goto done;
-    }
-    if (sscanf(out.c_str(), "%1023[^\r\n]", first) != 1 || strncmp(first, "## ", 3) != 0) {
-        SetErr(ERR, "Unexpected git status output", "%s", out.c_str());
-        goto done;
-    }
-    if (strncmp(first, "## No commits yet", 17) == 0) {
+    if (!OpenRepo(&repo)) goto done;
+
+    rc = git_repository_head(&head, repo);
+    if (rc == GIT_EUNBORNBRANCH || rc == GIT_ENOTFOUND) {
         SetErr(WARN, "Nothing to push: there are no commits yet", nullptr);
         goto done;
     }
-    if (strncmp(first, "## HEAD (no branch)", 19) == 0) {
+    if (rc < 0) {
+        SetErr(ERR, "Cannot read HEAD", "libgit2 error %d: %s", rc, GitMsg());
+        goto done;
+    }
+    if (!git_reference_is_branch(head)) {
         SetErr(ERR, "Cannot push a detached HEAD", "Check out a branch first.");
         goto done;
     }
 
-    p = strstr(first, "...");
-    if (p && sscanf(p + 3, "%511s", up) == 1 && !strstr(first, "[gone]")) {
-        upstream = up;
-        if ((p = strstr(first, "ahead ")) != nullptr)  sscanf(p, "ahead %d", &ahead);
-        if ((p = strstr(first, "behind ")) != nullptr) sscanf(p, "behind %d", &behind);
+    rc = git_branch_upstream(&up, head);
+    if (rc == GIT_ENOTFOUND) { ok = true; goto done; }      // no upstream (or it is gone)
+    if (rc < 0) {
+        SetErr(ERR, "Cannot read the upstream branch", "%s\nlibgit2 error %d: %s", git_reference_name(head), rc, GitMsg());
+        goto done;
     }
+    rc = git_branch_name(&name, up);
+    if (rc < 0 || !name) {
+        SetErr(ERR, "Cannot read the upstream branch name", "%s\nlibgit2 error %d: %s", git_reference_name(up), rc, GitMsg());
+        goto done;
+    }
+    local = git_reference_target(head);
+    remote = git_reference_target(up);
+    if (!local || !remote) {
+        SetErr(ERR, "Cannot resolve the branch or its upstream", "%s, %s", git_reference_name(head), name);
+        goto done;
+    }
+    rc = git_graph_ahead_behind(&a, &b, repo, local, remote);
+    if (rc < 0) {
+        SetErr(ERR, "Cannot count the commits to push", "%s\nlibgit2 error %d: %s", name, rc, GitMsg());
+        goto done;
+    }
+    upstream = name;
+    ahead = (int)a;
+    behind = (int)b;
     ok = true;
 
 done:
+    git_reference_free(up);
+    git_reference_free(head);
+    git_repository_free(repo);
     MSG_ERR(err);
     return ok;
 }
 
 /**
- * @details Remote and branch names go into double-quoted command lines, so names containing `"` or `\` are
- * refused. The first `git remote` line is used when there is no `origin`. `<repository directory name>` is
- * @ref git_repo, or the last component of @ref RepoRoot when that is empty. `-u` makes later pushes plain `git push`.
+ * @details With an upstream, the refspec is `refs/heads/<branch>:<branch.<branch>.merge>` on
+ * `branch.<branch>.remote`. Without one: `origin`, else the first remote by name, else a new `origin`
+ * (`<git_server>/<git_user>/<git_repo>.git`, @ref git_repo or the last component of @ref RepoRoot; `name.git` is
+ * accepted too); after the push `branch.<branch>.remote` and `.merge` are written, which is what `-u` does.
  */
 bool SYW::Push(std::string& summary)
 {
-    std::string upstream, out, remote;
-    char cmd[8192], url[2048], names[1024];
+    git_repository* repo = nullptr;
+    git_remote* created = nullptr;
+    git_config* cfg = nullptr;
+    git_buf remoteBuf = GIT_BUF_INIT;
+    git_buf mergeBuf = GIT_BUF_INIT;
+    git_strarray remotes = { nullptr, 0 };
+    std::string upstream, remote, refname, server;
+    char url[2048], text[1024], key[1200];
     const char* base;
-    char* line;
+    size_t i;
     int ahead = 0, behind = 0, rc, n;
     bool ok = false;
 
@@ -1034,46 +1580,47 @@ bool SYW::Push(std::string& summary)
         SetErr(WARN, "Nothing to push", "Open a document on a branch first.");
         goto done;
     }
-    if (CurrentBranch.find_first_of("\"\\") != std::string::npos) {
-        SetErr(ERR, "Unsupported branch name", "%s", CurrentBranch.c_str());
-        goto done;
-    }
-
-    if (!UpstreamStatus(upstream, ahead, behind)) { ok = false; return false; }   // already published
+    if (!UpstreamStatus(upstream, ahead, behind)) return false;   // already published
     err = Error();
+    refname = "refs/heads/" + CurrentBranch;
 
-    if (!upstream.empty()) {
-        if (ahead == 0) {
-            if (behind) snprintf(url, sizeof url, "Nothing to push (%d new on %s; pull needed)", behind, upstream.c_str());
-            else        snprintf(url, sizeof url, "Everything is pushed (%s)", upstream.c_str());
-            summary = url;
-            ok = true;
-            goto done;
-        }
-        rc = Shell("git push", out);
-        if (rc != 0) {
-            SetErr(ERR, rc < 0 ? "Could not run git push" : "git push failed", "exit code %d\n%s", rc, out.c_str());
-            goto done;
-        }
-        snprintf(url, sizeof url, "Pushed %d commit%s to %s", ahead, ahead == 1 ? "" : "s", upstream.c_str());
-        summary = url;
+    if (!upstream.empty() && ahead == 0) {
+        if (behind) snprintf(text, sizeof text, "Nothing to push (%d new on %s; pull needed)", behind, upstream.c_str());
+        else        snprintf(text, sizeof text, "Everything is pushed (%s)", upstream.c_str());
+        summary = text;
         ok = true;
         goto done;
     }
 
-    // No upstream yet: choose or create a remote, then push with -u.
-    rc = Shell("git remote", out);
-    if (rc != 0) {
-        SetErr(ERR, rc < 0 ? "Could not run git remote" : "git remote failed", "exit code %d\n%s", rc, out.c_str());
+    if (!OpenRepo(&repo)) goto done;
+
+    if (!upstream.empty()) {                                     // git push
+        rc = git_branch_upstream_remote(&remoteBuf, repo, refname.c_str());
+        if (rc == 0) rc = git_branch_upstream_merge(&mergeBuf, repo, refname.c_str());
+        if (rc < 0 || !remoteBuf.ptr || !mergeBuf.ptr) {
+            SetErr(ERR, "Cannot read the upstream configuration", "%s\nlibgit2 error %d: %s", refname.c_str(), rc, GitMsg());
+            goto done;
+        }
+        if (!PushRefspec(repo, remoteBuf.ptr, refname + ":" + mergeBuf.ptr)) goto done;
+        snprintf(text, sizeof text, "Pushed %d commit%s to %s", ahead, ahead == 1 ? "" : "s", upstream.c_str());
+        summary = text;
+        ok = true;
         goto done;
     }
-    for (line = strtok(&out[0], "\r\n"); line; line = strtok(nullptr, "\r\n")) {
-        if (strcmp(line, "origin") == 0) { remote = line; break; }
-        if (remote.empty()) remote = line;
+
+    // No upstream yet: choose or create a remote, then push and record the upstream (-u).
+    rc = git_remote_list(&remotes, repo);
+    if (rc < 0) {
+        SetErr(ERR, "Cannot list the git remotes", "libgit2 error %d: %s", rc, GitMsg());
+        goto done;
+    }
+    for (i = 0; i < remotes.count; ++i) {
+        if (strcmp(remotes.strings[i], "origin") == 0) { remote = "origin"; break; }
+        if (remote.empty() || strcmp(remotes.strings[i], remote.c_str()) < 0) remote = remotes.strings[i];
     }
 
     if (remote.empty()) {
-        std::string server = git_server;
+        server = git_server;
         while (!server.empty() && server.back() == '/') server.pop_back();
         if (!git_repo.empty()) {
             base = git_repo.c_str();
@@ -1084,45 +1631,60 @@ bool SYW::Push(std::string& summary)
         n = (git_repo.size() > 4 && git_repo.compare(git_repo.size() - 4, 4, ".git") == 0)      // "name.git" is accepted too
             ? snprintf(url, sizeof url, "%s/%s/%s", server.c_str(), git_user.c_str(), base)
             : snprintf(url, sizeof url, "%s/%s/%s.git", server.c_str(), git_user.c_str(), base);
-        if (n < 0 || (size_t)n >= sizeof url || strpbrk(url, "\"\\")) {
-            SetErr(ERR, "Cannot build the remote URL", "git_server=%s git_user=%s", git_server.c_str(), git_user.c_str());
+        if (n < 0 || (size_t)n >= sizeof url || server.empty() || git_user.empty() || !*base) {
+            SetErr(ERR, "Cannot build the remote URL", "git_server=%s git_user=%s git_repo=%s",
+                   git_server.c_str(), git_user.c_str(), base);
             goto done;
         }
-        n = snprintf(cmd, sizeof cmd, "git remote add origin \"%s\"", url);
-        if (n < 0 || (size_t)n >= sizeof cmd) { SetErr(ERR, "git remote command too long", "%s", url); goto done; }
-        rc = Shell(cmd, out);
-        if (rc != 0) {
-            SetErr(ERR, rc < 0 ? "Could not run git remote add" : "git remote add failed", "exit code %d\n%s\n%s", rc, cmd, out.c_str());
+        rc = git_remote_create(&created, repo, "origin", url);
+        if (rc < 0) {
+            SetErr(ERR, "git remote add failed", "origin %s\nlibgit2 error %d: %s", url, rc, GitMsg());
             goto done;
         }
         remote = "origin";
     }
-    if (remote.find_first_of("\"\\") != std::string::npos) {
-        SetErr(ERR, "Unsupported remote name", "%s", remote.c_str());
-        goto done;
-    }
 
-    n = snprintf(cmd, sizeof cmd, "git push -u \"%s\" \"%s\"", remote.c_str(), CurrentBranch.c_str());
-    if (n < 0 || (size_t)n >= sizeof cmd) { SetErr(ERR, "git push command too long", "%s", CurrentBranch.c_str()); goto done; }
-    rc = Shell(cmd, out);
-    if (rc != 0) {
-        SetErr(ERR, rc < 0 ? "Could not run git push" : "git push failed", "exit code %d\n%s\n%s", rc, cmd, out.c_str());
-        goto done;
+    if (!PushRefspec(repo, remote.c_str(), refname + ":" + refname)) goto done;
+
+    // -u: record the upstream. The push itself succeeded, so a failure here is only a warning.
+    rc = git_repository_config(&cfg, repo);
+    if (rc == 0) {
+        n = snprintf(key, sizeof key, "branch.%s.remote", CurrentBranch.c_str());
+        rc = (n < 0 || (size_t)n >= sizeof key) ? -1 : git_config_set_string(cfg, key, remote.c_str());
     }
-    snprintf(names, sizeof names, "Pushed %s to %s and set it as upstream", CurrentBranch.c_str(), remote.c_str());
-    summary = names;
+    if (rc == 0) {
+        n = snprintf(key, sizeof key, "branch.%s.merge", CurrentBranch.c_str());
+        rc = (n < 0 || (size_t)n >= sizeof key) ? -1 : git_config_set_string(cfg, key, refname.c_str());
+    }
+    if (rc < 0) {
+        SetErr(WARN, "Pushed, but could not record the upstream branch", "%s -> %s\nlibgit2 error %d: %s",
+               CurrentBranch.c_str(), remote.c_str(), rc, GitMsg());
+    }
+    snprintf(text, sizeof text, "Pushed %s to %s and set it as upstream", CurrentBranch.c_str(), remote.c_str());
+    summary = text;
     ok = true;
 
 done:
+    git_config_free(cfg);
+    git_strarray_dispose(&remotes);
+    git_buf_dispose(&mergeBuf);
+    git_buf_dispose(&remoteBuf);
+    git_remote_free(created);
+    git_repository_free(repo);
     MSG_ERR(err);
     return ok;
 }
 
-/// @details `git remote` prints one remote per line; any output with exit code 0 means there is one.
+/// @details Opens the repository directly (not through OpenRepo()) so that a failure leaves @ref err alone.
 bool SYW::HasRemote()
 {
-    std::string out;
-    int rc = Shell("git remote", out);
+    git_repository* repo = nullptr;
+    git_strarray remotes = { nullptr, 0 };
+    bool has = false;
 
-    return rc == 0 && out.find_first_not_of(" \t\r\n") != std::string::npos;
+    if (GitInit < 0 || git_repository_open_ext(&repo, ".", 0, nullptr) < 0) return false;
+    if (git_remote_list(&remotes, repo) == 0) has = remotes.count > 0;
+    git_strarray_dispose(&remotes);
+    git_repository_free(repo);
+    return has;
 }

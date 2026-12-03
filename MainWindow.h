@@ -30,7 +30,9 @@ class QTreeWidget;
  * | AbsPath           | QFileInfo::absoluteFilePath()                               |
  * | CdToFile          | QDir::setCurrent()                                          |
  * | BasePath          | QFileInfo::completeBaseName() + absoluteDir()               |
- * | Shell             | QProcess (stdout+stderr merged, 5 s start / 30 s run limit) |
+ * | CanonicalPath     | QFileInfo::canonicalFilePath() (canonical directory + name if missing) |
+ * | Shell             | QProcess, Markdown conversion only (stdout+stderr merged, 5 s start / 120 s run limit) |
+ * | GetCredentials    | two QInputDialog::getText() prompts (user name, password/token hidden) |
  * | LaunchEditor      | the @ref editorProc QProcess                                |
  * | GetCommitMessage  | QInputDialog::getMultiLineText()                            |
  * | DiffHtml          | diff_match_patch on word/line/paragraph tokens, see DiffToHtml() |

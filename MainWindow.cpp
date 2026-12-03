@@ -304,6 +304,7 @@ void MainWindow::buildMenu()
  * @details Hooks that report failure (Shell, LaunchEditor) pass the exit code or PID back to SYW and put the
  * description in `Error` (via SYW::SetErr), so the error contract holds across the GUI boundary.
  * Command lines are split with QProcess::splitCommand(), so templates must quote paths containing spaces.
+ * Git itself is not run as a process (SYW uses libgit2); Shell only runs the Markdown conversion.
  */
 void MainWindow::wireSyw()
 {
@@ -325,6 +326,15 @@ void MainWindow::wireSyw()
     };
     syw.CdToRepo = [](const std::string& path) {
         return QDir::setCurrent(QString::fromStdString(path));
+    };
+
+    // libgit2 reports the repository root with symbolic links resolved; compare like with like.
+    syw.CanonicalPath = [](const std::string& path) {
+        const QFileInfo fi(QString::fromUtf8(path.c_str()));
+        if (fi.exists()) return fi.canonicalFilePath().toStdString();
+        const QString dir = QFileInfo(fi.absolutePath()).canonicalFilePath();     // file not created yet
+        if (dir.isEmpty()) return std::string();
+        return QDir(dir).filePath(fi.fileName()).toStdString();
     };
 
     syw.BasePath = [](const std::string& file) {
@@ -353,7 +363,7 @@ void MainWindow::wireSyw()
             output = (program + ": " + p.errorString()).toStdString();
             return -1;
         }
-        if (!p.waitForFinished(120000)) {      // a push of a large DOCX can take a while
+        if (!p.waitForFinished(120000)) {      // pandoc on a large DOCX can take a while
             p.kill();
             output = (program + ": timed out").toStdString();
             return -1;
@@ -361,6 +371,22 @@ void MainWindow::wireSyw()
         output = QString::fromUtf8(p.readAll()).toStdString();
         if (p.exitStatus() != QProcess::NormalExit) return -1;
         return p.exitCode();
+    };
+
+    // HTTPS sign-in for Push(): libgit2 cannot use git's credential helpers. Kept for the session by SYW.
+    syw.GetCredentials = [this](const std::string& url, std::string& user, std::string& secret) {
+        bool ok = false;
+        const QString where = QString::fromUtf8(url.c_str());
+        const QString name = QInputDialog::getText(this, "Git sign-in", "User name for " + where,
+                                                   QLineEdit::Normal, QString::fromUtf8(user.c_str()), &ok).trimmed();
+        if (!ok || name.isEmpty()) return false;
+        const QString token = QInputDialog::getText(this, "Git sign-in",
+                                                    "Password or access token for " + name + " at " + where,
+                                                    QLineEdit::Password, QString(), &ok);
+        if (!ok || token.isEmpty()) return false;
+        user = name.toUtf8().constData();
+        secret = token.toUtf8().constData();
+        return true;
     };
 
     syw.LaunchEditor = [this](const std::string& command) -> long {

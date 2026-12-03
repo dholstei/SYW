@@ -15,14 +15,23 @@ QT_PREFIX ?= /usr/local/Qt/6.5.3/gcc_64
 QT_INC    := $(QT_PREFIX)/include
 QT_LIB    := $(QT_PREFIX)/lib
 MOC       := $(QT_PREFIX)/libexec/moc
+# libgit2 >= 1.1 (all git operations; no git executable at run time). Distribution package: LIBGIT2_PREFIX=/usr
+LIBGIT2_PREFIX ?= /home/danny/Repos/libgit2/build
+LIBGIT2_INC    := $(LIBGIT2_PREFIX)/include
+# Shared by default. Static: the archive plus libgit2's own dependencies (the "Libs.private" and
+# "Requires.private" lines of libgit2.pc; -lssh2 too if built with -DUSE_SSH=libssh2), e.g.
+#   gmake LIBGIT2_LIBS="/usr/local/lib64/libgit2.a -lssl -lcrypto -lz -lrt"
+LIBGIT2_LIBS   ?= -lgit2
 
 
 INCLUDES:=-I/usr/include/libxml2 -I~/Repos/XmlCls
 INCLUDES:=$(INCLUDES) -I/usr/include
 INCLUDES:=$(INCLUDES) -I./ -I../XmlCls -I../cpp-base64 -Iextern/diff-match-patch/cpp
 INCLUDES:=$(INCLUDES) -I$(QT_INC) -I$(QT_INC)/QtCore -I$(QT_INC)/QtGui -I$(QT_INC)/QtWidgets
+INCLUDES:=$(INCLUDES) -I$(LIBGIT2_INC)
 LDFLAGS=$(DEBUG)
 LDLIBS:=-lpthread -lxml2 -L$(QT_LIB) -lQt6Widgets -lQt6Gui -lQt6Core -Wl,-rpath,$(QT_LIB)
+LDLIBS:=$(LDLIBS) -L$(LIBGIT2_PREFIX) $(LIBGIT2_LIBS) -Wl,-rpath,$(LIBGIT2_PREFIX)
 LIBXML:=../XmlCls/XmlCls.a -L../XmlCls -l:XmlClsLib.so ../cpp-base64/libBase64.a -Wl,-rpath,'$$ORIGIN/../XmlCls'
 # ifeq ($(STATIC),)
 # else

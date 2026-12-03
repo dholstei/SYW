@@ -17,7 +17,7 @@ For Git client installation and a school Git server where teachers can review re
 
 | File | Role |
 |------|------|
-| `SYW.h` / `SYW.cpp` | **Core** (`class SYW`) and `main()`. No GUI types in the class; everything external goes through hooks. |
+| `SYW.h` / `SYW.cpp` | **Core** (`class SYW`) and `main()`. No GUI types in the class; everything external goes through hooks; git through libgit2. |
 | `MainWindow.h` / `MainWindow.cpp` | **Qt front end**: File and View menus, branch/commit/file tree, Markdown popup viewer, snapshot diff, editor process, file watching. Wires the hooks. |
 | `Error.h` | `Error` object, `MSG_ERR()` and the `Error::Publisher` output hook. |
 | `Makefile` | GNU make build (explicit Qt flags, `moc` rule). |
@@ -31,13 +31,28 @@ The headers are documented with Doxygen-style comments (`@brief`, `@param`, `@de
 
 ### Linux (GNU make)
 
-Requirements: GNU make, g++ (C++17 or later), Qt 6 Widgets, and the sibling repositories `../XmlCls` and
-`../cpp-base64` that the link line currently expects.
+Requirements: GNU make, g++ (C++17 or later), Qt 6 Widgets, libgit2 1.1 or newer, and the sibling repositories
+`../XmlCls` and `../cpp-base64` that the link line currently expects.
+
+libgit2: `sudo apt install libgit2-dev` (Debian/Ubuntu) or `sudo dnf install libgit2-devel` (Fedora, EPEL), then
+build with `LIBGIT2_PREFIX=/usr`. Or build it from source (installs under `/usr/local`, the Makefile default):
+
+```sh
+git clone --branch v1.9.1 https://github.com/libgit2/libgit2.git && cd libgit2
+cmake -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTS=OFF -DBUILD_CLI=OFF
+cmake --build build && sudo cmake --install build
+```
+
+libgit2 1.9 builds **without SSH** unless asked: add `-DUSE_SSH=libssh2` (needs `libssh2-devel` / `libssh2-1-dev`)
+for `git@host:...` remotes. `-DUSE_SSH=exec` runs the system `ssh` instead (uses `~/.ssh/config` and the agent,
+but it is a child process, so not for iPadOS). Add `-DBUILD_SHARED_LIBS=OFF` for a static library.
 
 ```sh
 gmake                      # builds ./SYW  (release)
 gmake DEBUG=-g             # debug build
 gmake QT_PREFIX=/path/to/Qt/6.x/gcc_64    # different Qt (default: /usr/local/Qt/6.5.3/gcc_64)
+gmake LIBGIT2_PREFIX=/usr  # libgit2 from the distribution (default: /usr/local)
+gmake LIBGIT2_LIBS="/usr/local/lib64/libgit2.a -lssl -lcrypto -lz -lrt"   # static libgit2
 gmake clean
 ```
 
@@ -62,7 +77,7 @@ git clone https://github.com/dholstei/XmlCls.git
 git clone https://gitlab.gnome.org/GNOME/libxml2.git
 git clone https://github.com/microsoft/vcpkg.git
 vcpkg\bootstrap-vcpkg.bat -disableMetrics
-vcpkg\vcpkg.exe install openssl:x64-windows-static-md
+vcpkg\vcpkg.exe install openssl:x64-windows-static-md libgit2:x64-windows-static-md
 cmake -S libxml2 -B libxml2\build-ninja-x64 -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON -DLIBXML2_WITH_ICONV=OFF
 cmake --build libxml2\build-ninja-x64
 cd SYW
@@ -128,11 +143,13 @@ user default.
 
 - the **document must be inside a git repository** (a new repo with no commits is fine; the first save
   makes the initial commit),
-- `git` and `pandoc` on `PATH`, plus the editor specified in **File > Configure**,
-- `git config user.name` / `user.email` set, otherwise commits fail (the error says so).
+- `pandoc` on `PATH`, plus the editor specified in **File > Configure** (no `git` executable is needed: SYW
+  uses libgit2),
+- `user.name` / `user.email` set in the git configuration (`~/.gitconfig` or the repository's), otherwise
+  commits fail (the error says so).
 
-SYW changes the process **current directory** to the document's directory on open, and runs all git and
-pandoc commands there.
+SYW changes the process **current directory** to the document's directory on open; the repository is found
+from there (searching upwards, like git) and pandoc runs there.
 
 ### Online editors (Markdown exports)
 
@@ -178,12 +195,13 @@ Open(file)
   (any failure: Error set, published, session stays idle)
 
 editor saves  ->  QFileSystemWatcher  ->  500 ms debounce  ->  Save()
-  pandoc DOCX -> MD
-  git add DOCX MD
-  git diff --cached --quiet   (nothing changed? stop)
-  ask for commit message      (empty / Cancel? skip, files stay staged)
-  git commit -F <msgfile> -- DOCX MD
-  git log per branch -> branch / commit / file tree
+  pandoc DOCX -> MD                      (Shell hook: the only external command)
+  CommitFiles():                         (libgit2)
+    add DOCX MD to the index             git add
+    HEAD tree vs index for DOCX MD       git diff --cached --quiet   (nothing changed? stop)
+    ask for commit message               (empty / Cancel? skip, files stay staged)
+    tree = HEAD + DOCX MD, commit        git commit -F <msg> -- DOCX MD
+  RefreshLog(): walk each branch         git log --name-status -> branch / commit / file tree
 
 editor exits / window closes  ->  Exit(): final Save(), then Quit()
 ```
@@ -195,7 +213,7 @@ Only the DOCX and its Markdown file are committed; other staged files are left a
 The revision row shows Git's single-line subject. Hover over the row to read the full commit message, including line breaks and blank lines between paragraphs.
 
 Select a single `.md` file in the tree (a commit's file node) and choose **View > Document** (or double-click
-it). `SYW::FileAtCommit(hash, path, content)` runs `git show <hash>:<path>` and `MainWindow::viewDocument()`
+it). `SYW::FileAtCommit(hash, path, content)` reads the blob at `<hash>:<path>` (like `git show`) and `MainWindow::viewDocument()`
 renders the result in a separate, non-modal window, so several snapshots can be open side by side. The action
 is enabled by `MainWindow::updateViewActions()` only for a single Markdown file that exists in its commit.
 The viewer uses `QTextBrowser::setMarkdown()`, which renders CommonMark/GitHub-style Markdown.
@@ -220,7 +238,7 @@ Settings live in XML files with a `<SYW>` root, read and written with [XmlCls](h
 | File | Loaded by | Purpose |
 |------|-----------|---------|
 | `~/.syw.xml` | `SYW::LoadConfig()` in `main()`, before any document | Defaults. Created from the compiled-in values if missing. |
-| `<git dir>/.syw.xml` (`git rev-parse --absolute-git-dir`) | `SYW::LoadDocConfig()` inside `Open()`, before the editor is launched | Per-document overrides plus `<git_repo>`; inside `.git`, so never committed. |
+| `<git dir>/.syw.xml` (`SYW::GitDir()`, same as `git rev-parse --absolute-git-dir`) | `SYW::LoadDocConfig()` inside `Open()`, before the editor is launched | Per-document overrides plus `<git_repo>`; inside `.git`, so never committed. |
 
 The server (`git_server`, `git_user`) is shared by all documents, but the repository is not: `<git_repo>` (`SYW::git_repo`) is
 given a value only in the per-document file; `~/.syw.xml` just declares an empty `<git_repo/>` (SaveConfig adds it if
@@ -239,17 +257,24 @@ while a document has overrides writes the effective values.
 **File > Push** (enabled while a document is open) calls `SYW::Push(summary)`; there is no confirmation.
 
 ```
-git status -sb -uno                          first line gives branch...upstream [ahead N, behind M]
+UpstreamStatus()                             branch.<b>.remote/.merge, ahead/behind the remote-tracking ref
   upstream, ahead 0     -> nothing to do ("Everything is pushed")
-  upstream, ahead > 0   -> git push
+  upstream, ahead > 0   -> push refs/heads/<b>:<merge ref> to the upstream remote          (git push)
   no upstream           -> remote = origin, else the first remote
-                           no remote at all -> git remote add origin <git_server>/<git_user>/<git_repo>.git   (repo = <git_repo> from .git/.syw.xml, else the directory name)
-                           git push -u <remote> <branch>
+                           no remote at all -> create origin = <git_server>/<git_user>/<git_repo>.git   (repo = <git_repo> from .git/.syw.xml, else the directory name)
+                           push refs/heads/<b>, then write branch.<b>.remote/.merge         (git push -u)
 ```
 
-`main()` sets `GIT_TERMINAL_PROMPT=0` and the `Shell` hook has no terminal, so git cannot ask for a password:
-credentials must come from a credential helper or SSH keys, otherwise git's own message is shown. A detached HEAD or a
-repository with no commits is refused.
+All of this is libgit2 (`git_remote_push()`); proxies are taken from `http.proxy` or `HTTPS_PROXY` as git does.
+libgit2 cannot run git's credential helpers, so sign-in works like this:
+
+- **SSH** remotes: the SSH agent, then `~/.ssh/id_ed25519`, `id_ecdsa`, `id_rsa` without passphrase.
+- **HTTPS** remotes: the `GetCredentials` hook asks for a user name (suggested: `git_user`) and a password or access
+  token (GitHub needs a [personal access token](https://github.com/settings/tokens)). The answer is kept in memory
+  for the session, never written to disk, and asked again (at most 3 times) if the server rejects it.
+
+A ref the server refuses (not a fast-forward, a server hook) is reported with the server's reason. A detached HEAD or
+a repository with no commits is refused.
 
 ### Auto push
 
@@ -269,7 +294,7 @@ Select exactly two `.md` file nodes (Ctrl-click, usually the same file in two co
 
 ```
 MainWindow::viewDiff()
-  SYW::OrderCommits(a, b, bIsOlder)   git log -1 --format=%ct, parsed with sscanf; same second -> git merge-base --is-ancestor
+  SYW::OrderCommits(a, b, bIsOlder)   committer times; same second -> ancestry (git_graph_descendant_of)
   SYW::DiffFiles(old, new, html)      two FileAtCommit() calls, then the DiffHtml hook at SYW::DiffLevel
     DiffToHtml()                      (MainWindow.cpp) diff_match_patch on tokens, rendered as HTML
 ```
@@ -285,7 +310,7 @@ never sees diff-match-patch: it only knows the `DiffHtml` hook, so a different d
 
 `SYW` never calls Qt. It calls these `std::function` members, which `MainWindow::wireSyw()` assigns. The
 defaults are inert and fail safe (for example the default `Shell` returns -1), so a missing hook is an
-error, not silent success.
+error, not silent success. Git needs no hook beyond `CanonicalPath` and `GetCredentials`: it is a library call.
 
 | Hook | Signature | Purpose |
 |------|-----------|---------|
@@ -293,7 +318,9 @@ error, not silent success.
 | `AbsPath` | `std::string(const std::string&)` | Absolute path |
 | `CdToFile` | `bool(const std::string&)` | `chdir` to the file's directory |
 | `BasePath` | `std::string(const std::string&)` | Path without extension |
-| `Shell` | `int(const std::string& cmd, std::string& out)` | Run a command, capture stdout+stderr, return the **real exit code** (-1 = could not run) |
+| `CanonicalPath` | `std::string(const std::string&)` | Path with symbolic links resolved, to match libgit2's repository root |
+| `Shell` | `int(const std::string& cmd, std::string& out)` | Run the `to_Markdown` command, capture stdout+stderr, return the **real exit code** (-1 = could not run) |
+| `GetCredentials` | `bool(const std::string& url, std::string& user, std::string& secret)` | HTTPS user name and password/token for a push (false = cancelled) |
 | `LaunchEditor` | `long(const std::string&)` | Start the editor, return its PID (0 = failed) |
 | `GetCommitMessage` | `std::string()` | Commit message (empty = skip the commit) |
 | `OnOpened`, `OnSaved`, `Quit` | `void()` | Notifications |
@@ -322,21 +349,24 @@ Code that calls `Open()` or `Save()` can inspect `if (syw.err)` afterwards. In t
 ## Conventions
 
 - Plain C-style string handling (`snprintf`, `strerror`, char buffers, truncation checked) where practical.
-- Conventional, well-tested library calls for paths and processes (`QFileInfo`, `QDir`, `QProcess`).
-- Paranoid error handling: every API failure ends up in `err` with `msg` and `data`.
-- Commit messages go through a temporary file (`git commit -F`) to avoid shell-escaping problems.
+- Conventional, well-tested library calls for paths, processes and git (`QFileInfo`, `QDir`, `QProcess`, libgit2).
+- Paranoid error handling: every API failure ends up in `err` with `msg` and `data` (for libgit2: the return code
+  and `git_error_last()`'s message).
+- No git command lines: names, paths and messages go to libgit2 as data, so quotes and spaces need no escaping.
 
 ## Known limitations
 
 - `fopen()` on a UTF-8 path fails for non-ASCII names on Windows; the rest goes through Qt.
 - `to_Markdown` and the commit step assume `<name>.docx` produces `<name>.md`.
-- `git_server` / `git_user` are placeholders for push support; the plan is to manage properties with
-  [XmlCls](https://github.com/dholstei/XmlCls).
+- git hooks (`pre-commit`, ...) and credential helpers are not run (libgit2 runs no programs).
+- `to_Markdown` (pandoc) is still an external command through the `Shell` hook, so a desktop session cannot run on
+  iPadOS yet; online sessions (Markdown exports) do not need it.
 - Commands are split with `QProcess::splitCommand()`; file paths containing a double quote are not supported.
 
 ## Roadmap
 
 - macOS build.
+- iPadOS: git is done (libgit2); the DOCX-to-Markdown step still needs a replacement for the external pandoc.
 - Windows follow-up:
   - `fopen()` on a UTF-8 path fails for non-ASCII names (use `_wfopen` with the path converted by Qt), in `SYW::Open()`
     and in the configuration-file checks.

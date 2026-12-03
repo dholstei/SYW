@@ -51,6 +51,23 @@ if(NOT EXISTS "${XMLCLS_DIR}/CMakeLists.txt")
 endif()
 add_subdirectory("${XMLCLS_DIR}" XmlCls EXCLUDE_FROM_ALL)
 
+# libgit2 (>= 1.1): every git operation goes through it, so no git executable is needed at run time.
+# vcpkg: `vcpkg install libgit2`; libgit2 1.9+ installs its own CMake package; otherwise pkg-config.
+find_package(unofficial-libgit2 CONFIG QUIET)
+if(TARGET unofficial::libgit2::libgit2)
+    set(SYW_LIBGIT2 unofficial::libgit2::libgit2)
+else()
+    find_package(libgit2 CONFIG QUIET)
+    if(TARGET libgit2::libgit2package)
+        set(SYW_LIBGIT2 libgit2::libgit2package)
+    else()
+        find_package(PkgConfig REQUIRED)
+        pkg_check_modules(LIBGIT2 REQUIRED IMPORTED_TARGET libgit2>=1.1)
+        set(SYW_LIBGIT2 PkgConfig::LIBGIT2)
+    endif()
+endif()
+message(STATUS "Using libgit2 target ${SYW_LIBGIT2}")
+
 qt_add_executable(SYW
     SYW.cpp SYW.h
     MainWindow.cpp MainWindow.h
@@ -59,7 +76,7 @@ qt_add_executable(SYW
 set_target_properties(SYW PROPERTIES AUTOMOC ON WIN32_EXECUTABLE ON)
 target_compile_features(SYW PRIVATE cxx_std_17)
 target_include_directories(SYW PRIVATE "${diff_dir}")
-target_link_libraries(SYW PRIVATE Qt6::Widgets XmlCls)
+target_link_libraries(SYW PRIVATE Qt6::Widgets XmlCls ${SYW_LIBGIT2})
 
 if(MSVC)
     target_compile_options(SYW PRIVATE /utf-8 /Zc:__cplusplus)

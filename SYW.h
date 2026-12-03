@@ -7,7 +7,7 @@
  *
  *  1. @ref SYW::Open launches an external editor on a DOCX file (and checks that the file lives in a git repo),
  *  2. every time the editor saves, @ref SYW::Save converts the DOCX to Markdown with pandoc and commits
- *     both files to git,
+ *     both files to git (through libgit2: no git executable and no shell are needed),
  *  3. when the editor closes, @ref SYW::Exit does a final save and quits the program.
  *
  * The class is deliberately GUI- and OS-independent. Everything that touches the outside world (file
@@ -33,6 +33,11 @@
 #include <vector>
 
 #include "Error.h"
+
+// libgit2 handles used by the private helpers; git2.h itself is included only in SYW.cpp.
+struct git_repository;
+struct git_commit;
+struct git_credential;
 
 /**
  * @brief One file touched by a commit.
@@ -73,8 +78,6 @@ struct GitBranch
  */
 class SYW
 {
-private:
-    /* data */
 public:
     /// @name State
     /// @{
@@ -87,9 +90,9 @@ public:
      */
     Error err;
 
-    /// Git server (reserved for the future push support; currently unused).
+    /// Git server; Push() builds the URL of a new `origin` as `<git_server>/<git_user>/<git_repo>.git`.
     std::string git_server = "https://github.com";
-    /// Git user name (reserved for the future push support; currently unused).
+    /// Account on the git server; also the user name suggested when the server asks for HTTPS credentials.
     std::string git_user = "user";
 
     /**
@@ -155,9 +158,17 @@ public:
     /// @}
     /// @}
 
-    /// Constructs an idle session (no file open, all hooks at their inert defaults).
+    /// @name Git credentials (session only, never written to a file)
+    /// Filled by the @ref GetCredentials hook during a push, reused by later pushes, cleared when the server
+    /// rejects them.
+    /// @{
+    std::string CredUser;               ///< HTTPS user name.
+    std::string CredSecret;             ///< HTTPS password or access token.
+    /// @}
+
+    /// Constructs an idle session (no file open, all hooks at their inert defaults) and initialises libgit2.
     SYW(/* args */);
-    /// Destroys the session. Does not stop the editor; use Exit() first.
+    /// Destroys the session and shuts libgit2 down. Does not stop the editor; use Exit() first.
     ~SYW();
 
     /// @name Hooks
@@ -175,14 +186,14 @@ public:
     std::function<std::string()> GetFileName = []() { return ""; };
 
     /**
-     * @brief OS shell command executor.
+     * @brief OS shell command executor; used only for the @ref to_Markdown conversion (git goes through libgit2).
      *
      * @param command The shell command to execute (run in the current directory).
      * @param output  Receives stdout+stderr, or a description if the command could not be run.
      * @returns The exit code, or -1 if the command could not be started, crashed or timed out.
      *
-     * @note Callers rely on the exit code: git commands such as `git diff --cached --quiet` use 0/1
-     *       to answer yes/no, so a front end must pass the real exit code through.
+     * @note Save() treats any non-zero exit code as a failed conversion, so a front end must pass the real
+     *       exit code through.
      */
     std::function<int(const std::string&, std::string&)> Shell =
         [](const std::string&, std::string& output) { output = "Shell hook not set"; return -1; };
@@ -213,6 +224,32 @@ public:
 
     /// Enter the selected online repository directory.
     std::function<bool(const std::string&)> CdToRepo = [](const std::string&) { return false; };
+
+    /**
+     * @brief Canonical form of a path: absolute, symbolic links resolved, `/` as separator.
+     *
+     * Used to find a file's path relative to the repository root, which libgit2 reports in canonical form.
+     * Must also work for a file that does not exist yet (canonical directory + file name).
+     *
+     * @param path An absolute path.
+     * @returns The canonical path, or an empty string if it cannot be resolved.
+     */
+    std::function<std::string(const std::string&)> CanonicalPath = [](const std::string& path) { return path; };
+
+    /**
+     * @brief Asks for HTTPS credentials when the git server wants them during Push().
+     *
+     * libgit2 cannot run git's credential helpers, so the front end asks (MainWindow: two input dialogs).
+     * The answer is kept in @ref CredUser / @ref CredSecret for the rest of the session. SSH remotes use the
+     * SSH agent or an unencrypted key in `~/.ssh` instead and never call this hook.
+     *
+     * @param url    URL of the remote.
+     * @param user   In: suggested user name (from the URL, else @ref git_user). Out: the user name.
+     * @param secret Out: password or access token (GitHub needs a personal access token).
+     * @returns `false` if the user cancelled; the push then fails.
+     */
+    std::function<bool(const std::string& url, std::string& user, std::string& secret)> GetCredentials =
+        [](const std::string&, std::string&, std::string&) { return false; };
 
     /**
      * @brief `file` without its extension, directory kept.
@@ -318,6 +355,28 @@ public:
      */
     bool RefreshLog();
 
+    /**
+     * @brief Stage `files` and, if that changed anything, commit exactly those files (`git add` + `git commit -- <files>`).
+     *
+     * Other changes already staged in the index are left staged and are not part of the commit. Asks
+     * @ref GetCommitMessage only when there is something to commit; an empty answer skips the commit (the
+     * files stay staged). The author and committer come from `user.name` / `user.email` in the git
+     * configuration. No publishing: sets @ref err and returns.
+     *
+     * @param files     Absolute paths inside the repository (a missing file is staged as deleted).
+     * @param committed Set to `true` if a commit was made.
+     * @returns `true` on success (also when there was nothing to commit or the author declined);
+     *          `false` with @ref err set on failure.
+     */
+    bool CommitFiles(const std::vector<std::string>& files, bool& committed);
+
+    /**
+     * @brief Absolute path of the repository's git directory (`git rev-parse --absolute-git-dir`), no trailing `/`.
+     *
+     * Correct for worktrees and submodules, where `.git` is a file. No publishing: sets @ref err and returns.
+     */
+    bool GitDir(std::string& dir);
+
     /// Which configuration file SaveConfig() writes.
     enum configScope {
         ConfigDefault,      ///< `~/.syw.xml`: defaults for every document.
@@ -383,7 +442,7 @@ public:
     bool WriteConfigFile(const char* path, bool document);
 
     /**
-     * @brief Ask `git status -sb` what the current branch tracks.
+     * @brief What the current branch tracks, and how far it is ahead of and behind it (like `git status -sb`).
      *
      * @param upstream Receives the upstream branch (`origin/main`), or an empty string if the branch has none.
      * @param ahead    Commits not yet pushed (0 if there is no upstream).
@@ -398,33 +457,33 @@ public:
      *
      * 1. UpstreamStatus() decides what to do. With an upstream and nothing ahead, nothing is pushed and
      *    `summary` says so (not an error).
-     * 2. With an upstream: `git push`.
+     * 2. With an upstream: push the branch to it (`git push`).
      * 3. Without one: the remote is `origin` if present, else the first remote. If there is no remote
      *    at all, `origin` is added as `<git_server>/<git_user>/<git_repo>.git` (@ref git_repo, or the repository directory name if that is empty).
-     *    Then `git push -u <remote> <branch>` pushes and records the upstream.
+     *    Then the branch is pushed and recorded as upstream (`git push -u <remote> <branch>`).
      *
-     * git is run with no terminal, so credentials must come from a credential helper or SSH keys; if they
-     * do not, git's own message ends up in @ref err.
+     * Credentials: SSH remotes try the SSH agent, then `~/.ssh/id_ed25519`, `id_ecdsa`, `id_rsa` (no
+     * passphrase). HTTPS remotes ask the @ref GetCredentials hook (at most 3 times). A ref the server
+     * refuses (e.g. not a fast-forward) is an error even though the connection succeeded.
      *
      * @param summary Receives a one-line result for the status bar.
      * @returns `true` on success (including "nothing to push"); `false` with @ref err set on failure.
      */
     bool Push(std::string& summary);
 
-    /// `true` if the repository has at least one remote (`git remote` lists something). Errors count as "no".
+    /// `true` if the repository has at least one remote. Errors count as "no" and leave @ref err alone.
     bool HasRemote();
 
     /**
-     * @brief Get the contents of a file as it was in a commit (`git show <hash>:<path>`).
+     * @brief Get the contents of a file as it was in a commit (like `git show <hash>:<path>`).
      *
      * Clears @ref err on entry and publishes it on exit, like Open() and Save().
      *
      * @param hash    Commit hash (abbreviated is fine); hexadecimal digits only.
-     * @param path    Path relative to the repository root, as listed in GitFile::path. Must not contain
-     *                a double quote or a backslash (the command line is split by the front end).
+     * @param path    Path relative to the repository root, `/` separated (for a rename, one side of GitFile::path).
      * @param content Receives the file contents (empty on failure).
-     * @returns `true` on success; `false` with @ref err set on failure (bad arguments, git could not run,
-     *          the file does not exist in that commit).
+     * @returns `true` on success; `false` with @ref err set on failure (bad arguments, unknown or ambiguous
+     *          commit, the file does not exist in that commit).
      */
     bool FileAtCommit(const std::string& hash, const std::string& path, std::string& content);
 
@@ -456,6 +515,36 @@ public:
      */
     bool DiffFiles(const std::string& oldHash, const std::string& oldPath,
                    const std::string& newHash, const std::string& newPath, std::string& html);
+
+private:
+    /// @name libgit2 helpers (SYW.cpp). Each records failures in @ref err and does not publish.
+    /// @{
+    int GitInit = -1;                   ///< `git_libgit2_init()` result from the constructor; negative = libgit2 unusable.
+
+    /// Open the repository containing the current directory (searching upwards, like git).
+    bool OpenRepo(git_repository** repo);
+    /// Commit for a (possibly abbreviated) hexadecimal hash; the caller frees it.
+    bool LookupCommit(git_repository* repo, const std::string& hash, git_commit** commit);
+    /// Hash, date, author, subject and message, as `git log --date=short %h %ad %an %s %B`.
+    bool DescribeCommit(git_commit* c, GitCommit& gc);
+    /// Files changed against the first parent, renames detected (`git log --name-status`); none for merges.
+    bool ChangedFiles(git_repository* repo, git_commit* c, std::vector<GitFile>& files);
+    /// At most @ref LogLimit commits of a local branch, newest first, children before parents.
+    bool BranchLog(git_repository* repo, const std::string& branch, std::vector<GitCommit>& commits);
+    /// Push one refspec (`refs/heads/x:refs/heads/y`) to a named remote; a refused ref is an error.
+    bool PushRefspec(git_repository* repo, const char* remoteName, const std::string& refspec);
+
+    /// libgit2 credential callback; `payload` is this object.
+    static int CredentialCallback(git_credential** out, const char* url, const char* userFromUrl,
+                                  unsigned int allowed, void* payload);
+    /// libgit2 per-ref push result callback; `payload` is this object.
+    static int PushRefCallback(const char* refname, const char* status, void* payload);
+
+    int PushSshTries = 0;               ///< Current push: 0 = SSH agent next, 1..3 = key files.
+    int PushHttpsTries = 0;             ///< Current push: HTTPS credential sets handed to libgit2.
+    std::string PushWhy;                ///< Current push: why the credential callback gave up.
+    std::string PushRejected;           ///< Current push: `ref: reason` lines for refs the server refused.
+    /// @}
 };
 
 #endif // SYW_H
