@@ -31,7 +31,7 @@ INCLUDES:=$(INCLUDES) -I$(QT_INC) -I$(QT_INC)/QtCore -I$(QT_INC)/QtGui -I$(QT_IN
 INCLUDES:=$(INCLUDES) -I$(LIBGIT2_INC)
 LDFLAGS=$(DEBUG)
 LDLIBS:=-lpthread -lxml2 -L$(QT_LIB) -lQt6Widgets -lQt6Gui -lQt6Core -Wl,-rpath,$(QT_LIB)
-LDLIBS:=$(LDLIBS) -L$(LIBGIT2_PREFIX) $(LIBGIT2_LIBS) -Wl,-rpath,$(LIBGIT2_PREFIX)
+LDLIBS:=$(LDLIBS) -L$(LIBGIT2_PREFIX) $(LIBGIT2_LIBS) -Wl,-rpath,$(LIBGIT2_PREFIX) 
 LIBXML:=../XmlCls/XmlCls.a -L../XmlCls -l:XmlClsLib.so ../cpp-base64/libBase64.a -Wl,-rpath,'$$ORIGIN/../XmlCls'
 # ifeq ($(STATIC),)
 # else

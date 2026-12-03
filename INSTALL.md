@@ -10,9 +10,7 @@ The example uses an Ubuntu server running OpenSSH and Gitolite. Writer `alex` ca
 push to `writing/alex-proposal`. Reviewer `ms-lee` can read its entire history.
 Replace `git.institution.example` with a hostname reachable from the client machines.
 
-# Required, minimum SYW dependency
-
-## Install Git on each client
+## Install Git on each client, *Optional*
 
 SYW itself does not run `git`: it reads and writes the repository with the libgit2 library built into it.
 The Git command line is still needed for the one-time setup below (user name and e-mail, keys, remotes) and is
