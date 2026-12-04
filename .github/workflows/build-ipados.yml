@@ -1,0 +1,46 @@
+name: Build SYW for iPadOS
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build-ipados:
+    runs-on: macos-15
+
+    steps:
+      - name: Checkout repository and submodules
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install Qt (macOS host + iOS/iPadOS target)
+        uses: jurplel/install-qt-action@v4
+        with:
+          version: '6.8.1'
+          host: 'mac'
+          target: 'ios'
+          arch: 'ios'
+          # Adjust if CMakeLists.txt requires additional add-on modules
+          modules: 'qt5compat qtsvg'
+
+      - name: Configure CMake for iPadOS
+        run: |
+          $Qt6_DIR/bin/qt-cmake -S . -B build -GXcode \
+            -DCMAKE_XCODE_ATTRIBUTE_TARGETED_DEVICE_FAMILY="2"
+
+      - name: Build for iPadOS Simulator
+        run: |
+          xcodebuild build \
+            -project build/*.xcodeproj \
+            -alltargets \
+            -configuration Release \
+            -destination "generic/platform=iOS Simulator" \
+            CODE_SIGNING_ALLOWED=NO
+
+      - name: Upload built app artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: SYW-iPadOS-Simulator
+          path: build/Release-iphonesimulator/*.app
