@@ -56,30 +56,57 @@ qt_add_executable(SYW
     MainWindow.cpp MainWindow.h
     "${diff_dir}/diff_match_patch.cpp"
 )
-set_target_properties(SYW PROPERTIES AUTOMOC ON WIN32_EXECUTABLE ON)
+set_target_properties(SYW PROPERTIES AUTOMOC ON WIN32_EXECUTABLE ON MACOSX_BUNDLE ON)
 target_compile_features(SYW PRIVATE cxx_std_17)
 target_include_directories(SYW PRIVATE "${diff_dir}")
 
 # libgit2 (>= 1.1): every git operation goes through it, so no git executable is needed at run time.
-set(LIBGIT2_ROOT
-    "C:/Users/dghol/source/repos/libgit2"
-)
-
+# Linked statically on Windows and macOS.
 target_compile_definitions(SYW PRIVATE
     GIT_STATIC
 )
 
-target_include_directories(SYW PRIVATE
-    "${LIBGIT2_ROOT}/include"
-)
-
-target_link_libraries(SYW PRIVATE
-    Qt6::Widgets
-    XmlCls
-    "C:/Users/dghol/source/repos/libgit2/build/Release/git2.lib"
-    winhttp
-    rpcrt4
-)
+if(WIN32)
+    set(LIBGIT2_ROOT "C:/Users/dghol/source/repos/libgit2" CACHE PATH "libgit2 source checkout with build/Release/git2.lib")
+    set(libgit2_lib "${LIBGIT2_ROOT}/build/Release/git2.lib")
+    if(NOT EXISTS "${libgit2_lib}")
+        message(FATAL_ERROR "No libgit2 library ${libgit2_lib}. Check LIBGIT2_ROOT.")
+    endif()
+    target_include_directories(SYW PRIVATE "${LIBGIT2_ROOT}/include")
+    target_link_libraries(SYW PRIVATE
+        Qt6::Widgets
+        XmlCls
+        "${libgit2_lib}"
+        winhttp
+        rpcrt4
+    )
+elseif(APPLE)
+    # Static libgit2 built with USE_SSH=libssh2 and USE_HTTPS=OpenSSL (see .github/workflows/include.sh),
+    # so its own dependencies are linked here: libssh2, OpenSSL, and zlib and iconv from the SDK.
+    set(LIBGIT2_ROOT "" CACHE PATH "libgit2 install prefix (lib/libgit2.a, include/git2.h)")
+    set(LIBSSH2_ROOT "" CACHE PATH "libssh2 install prefix (lib/libssh2.a)")
+    foreach(f "${LIBGIT2_ROOT}/lib/libgit2.a" "${LIBGIT2_ROOT}/include/git2.h" "${LIBSSH2_ROOT}/lib/libssh2.a")
+        if(NOT EXISTS "${f}")
+            message(FATAL_ERROR "Missing ${f}. Set LIBGIT2_ROOT and LIBSSH2_ROOT to the static install prefixes.")
+        endif()
+    endforeach()
+    find_package(OpenSSL REQUIRED COMPONENTS SSL Crypto)
+    find_package(ZLIB REQUIRED)
+    find_package(Iconv REQUIRED)
+    target_include_directories(SYW PRIVATE "${LIBGIT2_ROOT}/include")
+    target_link_libraries(SYW PRIVATE
+        Qt6::Widgets
+        XmlCls
+        "${LIBGIT2_ROOT}/lib/libgit2.a"
+        "${LIBSSH2_ROOT}/lib/libssh2.a"
+        OpenSSL::SSL
+        OpenSSL::Crypto
+        ZLIB::ZLIB
+        Iconv::Iconv
+    )
+else()
+    message(FATAL_ERROR "The CMake build supports Windows and macOS; on Linux use the Makefile.")
+endif()
 
 if(MSVC)
     target_compile_options(SYW PRIVATE /utf-8 /Zc:__cplusplus)
