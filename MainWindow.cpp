@@ -28,6 +28,9 @@
 #include <QLineEdit>
 #include <QLabel>
 #include <QMenuBar>
+#include <QMessageBox>
+#include <QSettings>
+#include <QVBoxLayout>
 #include <QHash>
 #include <QSet>
 #include <QStatusBar>
@@ -209,9 +212,13 @@ MainWindow::MainWindow(SYW& s, QWidget* parent)
     tree->setEnabled(false);              // active only while an editor is running
     setCentralWidget(tree);
 
+#ifdef Q_OS_IOS
+    menuBar()->setNativeMenuBar(false);   // draw File/View inside the window
+#endif
     buildMenu();
     wireSyw();
 
+#if QT_CONFIG(process)
     // Editor closed -> final save and quit.
     connect(&editorProc, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished),
             this, [this](int code, QProcess::ExitStatus status) {
@@ -224,6 +231,28 @@ MainWindow::MainWindow(SYW& s, QWidget* parent)
                 }
                 syw.Exit();
             });
+#endif
+
+#ifdef Q_OS_IOS
+    // Safari is set once to download into this folder (downloadSetup()); it must exist for the Files app to
+    // offer it. QStandardPaths::DownloadLocation is <sandbox>/Documents/Downloads on iPadOS.
+    downloads = QStandardPaths::writableLocation(QStandardPaths::DownloadLocation);
+    if (downloads.isEmpty() || !QDir().mkpath(downloads)) {
+        syw.SetErr(ERR, "Cannot create SYW's Downloads folder", "%s", qPrintable(downloads));
+        MSG_ERR(syw.err);
+    }
+    // SYW is suspended while Safari is in front, so the watcher missed any export: look again on return.
+    connect(qApp, &QGuiApplication::applicationStateChanged, this, [this](Qt::ApplicationState state) {
+        if (state == Qt::ApplicationActive && exportLock) debounce.start();
+    });
+    exportHint.setSingleShot(true);
+    exportHint.setInterval(5 * 60 * 1000);
+    connect(&exportHint, &QTimer::timeout, this, [this]() {
+        if (exportLock && !imported)
+            statusBar()->showMessage("No Markdown export has reached On My iPad > SYW > Downloads yet. "
+                                     "Check Settings > Apps > Safari > Downloads.");
+    });
+#endif
 
     // Saves from LibreOffice are write-to-temp + rename, so the watcher loses the
     // path after each change; debounce, then Save() (whose OnSaved re-adds the path).
@@ -249,13 +278,15 @@ void MainWindow::buildMenu()
 {
     QMenu* file = menuBar()->addMenu("&File");
 
+#if QT_CONFIG(process)                    // a desktop editor is a separate program
     QAction* open = file->addAction("&Open...");
     open->setShortcut(QKeySequence::Open);
     connect(open, &QAction::triggered, this, [this]() { syw.Open(); });
+#endif
 
     QAction* openOnline = file->addAction("Open Online &Document");
     connect(openOnline, &QAction::triggered, this, [this]() {
-        const QString repo = QFileDialog::getExistingDirectory(this, "Open online document repository");
+        const QString repo = pickRepository();
         if (!repo.isEmpty()) syw.Open(repo.toStdString(), true);
     });
 
@@ -271,6 +302,10 @@ void MainWindow::buildMenu()
     QAction* quit = file->addAction("&Quit");
     quit->setShortcut(QKeySequence::Quit);
     connect(quit, &QAction::triggered, this, &QWidget::close);
+#ifdef Q_OS_IOS
+    pushAct->setVisible(false);          // sharing is by zipped repository for now
+    quit->setVisible(false);             // iPadOS apps do not quit themselves
+#endif
 
     QMenu* view = menuBar()->addMenu("&View");
 
@@ -309,8 +344,7 @@ void MainWindow::buildMenu()
 void MainWindow::wireSyw()
 {
     syw.GetFileName = [this]() {
-        if (syw.online)
-            return QFileDialog::getExistingDirectory(this, "Open online document repository").toStdString();
+        if (syw.online) return pickRepository().toStdString();
         return QFileDialog::getOpenFileName(this, "Open document", QString(),
                                             "Word documents (*.docx);;All files (*)")
             .toStdString();
@@ -351,6 +385,23 @@ void MainWindow::wireSyw()
         return msg.trimmed().toStdString();
     };
 
+    // HTTPS sign-in for Push(): libgit2 cannot use git's credential helpers. Kept for the session by SYW.
+    syw.GetCredentials = [this](const std::string& url, std::string& user, std::string& secret) {
+        bool ok = false;
+        const QString where = QString::fromUtf8(url.c_str());
+        const QString name = QInputDialog::getText(this, "Git sign-in", "User name for " + where,
+                                                   QLineEdit::Normal, QString::fromUtf8(user.c_str()), &ok).trimmed();
+        if (!ok || name.isEmpty()) return false;
+        const QString token = QInputDialog::getText(this, "Git sign-in",
+                                                    "Password or access token for " + name + " at " + where,
+                                                    QLineEdit::Password, QString(), &ok);
+        if (!ok || token.isEmpty()) return false;
+        user = name.toUtf8().constData();
+        secret = token.toUtf8().constData();
+        return true;
+    };
+
+#if QT_CONFIG(process)
     syw.Shell = [](const std::string& command, std::string& output) -> int {
         QStringList args = QProcess::splitCommand(QString::fromStdString(command));
         if (args.isEmpty()) { output = "Empty command"; return -1; }
@@ -373,22 +424,6 @@ void MainWindow::wireSyw()
         return p.exitCode();
     };
 
-    // HTTPS sign-in for Push(): libgit2 cannot use git's credential helpers. Kept for the session by SYW.
-    syw.GetCredentials = [this](const std::string& url, std::string& user, std::string& secret) {
-        bool ok = false;
-        const QString where = QString::fromUtf8(url.c_str());
-        const QString name = QInputDialog::getText(this, "Git sign-in", "User name for " + where,
-                                                   QLineEdit::Normal, QString::fromUtf8(user.c_str()), &ok).trimmed();
-        if (!ok || name.isEmpty()) return false;
-        const QString token = QInputDialog::getText(this, "Git sign-in",
-                                                    "Password or access token for " + name + " at " + where,
-                                                    QLineEdit::Password, QString(), &ok);
-        if (!ok || token.isEmpty()) return false;
-        user = name.toUtf8().constData();
-        secret = token.toUtf8().constData();
-        return true;
-    };
-
     syw.LaunchEditor = [this](const std::string& command) -> long {
         QStringList args = QProcess::splitCommand(QString::fromStdString(command));
         if (args.isEmpty()) {
@@ -405,12 +440,47 @@ void MainWindow::wireSyw()
         }
         return static_cast<long>(editorProc.processId());
     };
+#else
+    syw.Shell = [](const std::string&, std::string& output) -> int {
+        output = "This platform cannot run programs";
+        return -1;
+    };
+    syw.LaunchEditor = [this](const std::string& command) -> long {
+        syw.SetErr(ERR, "Desktop editors cannot run on this platform", "%s\nChoose an online editor in File > Configure.",
+                   command.c_str());
+        return 0;
+    };
+#endif
 
     syw.OpenBrowser = [this]() { return openBrowser(); };
 
     syw.DiffHtml = DiffToHtml;
 
+#ifdef Q_OS_IOS
+    // Only the sandbox's own folders are writable; keep .syw.xml in the app's data folder.
+    syw.HomeDir = []() {
+        const QString dir = QStandardPaths::writableLocation(QStandardPaths::AppDataLocation);
+        if (dir.isEmpty() || !QDir().mkpath(dir)) return std::string();
+        return dir.toStdString();
+    };
+
+    // No global git configuration on iPadOS: ask for the author once, SYW stores it in the repository.
+    syw.GetIdentity = [this](std::string& name, std::string& email) {
+        bool ok = false;
+        const QString who = QInputDialog::getText(this, "Commit author",
+                                                  "Your name, as it should appear on this repository's revisions",
+                                                  QLineEdit::Normal, QString(), &ok).trimmed();
+        if (!ok || who.isEmpty()) return false;
+        const QString mail = QInputDialog::getText(this, "Commit author", "Your e-mail address",
+                                                   QLineEdit::Normal, QString(), &ok).trimmed();
+        if (!ok || mail.isEmpty()) return false;
+        name = who.toUtf8().constData();
+        email = mail.toUtf8().constData();
+        return true;
+    };
+#else
     syw.HomeDir = []() { return QDir::homePath().toStdString(); };
+#endif
 
     syw.OnStatus = [this](const std::string& text) {
         statusBar()->showMessage(QString::fromUtf8(text.c_str()), 10000);
@@ -470,8 +540,9 @@ bool MainWindow::openBrowser()
         syw.SetErr(ERR, "Expected a web document URL in editor/link", "%s", syw.link.c_str());
         return false;
     }
+    QString program;                      // empty: the system browser
+#if QT_CONFIG(process)
     QStringList args = QProcess::splitCommand(QString::fromStdString(syw.browser));
-    QString program;
     if (!args.isEmpty()) {
         program = args.takeFirst();
         const int arg = args.indexOf("%s");
@@ -481,6 +552,7 @@ bool MainWindow::openBrowser()
         }
         args[arg] = link;
     }
+#endif                                    // else: a browser command from a desktop's configuration is ignored
 
     downloads = QStandardPaths::writableLocation(QStandardPaths::DownloadLocation);
     const QDir dir(downloads);
@@ -506,15 +578,120 @@ bool MainWindow::openBrowser()
             return false;
         }
     }
+#ifdef Q_OS_IOS
+    downloadSetup();
+#endif
+#if QT_CONFIG(process)
     const bool launched = program.isEmpty() ? QDesktopServices::openUrl(url)
                                             : QProcess::startDetached(program, args);
+#else
+    const bool launched = QDesktopServices::openUrl(url);
+#endif
     if (!launched) {
         watcher.removePath(downloads);
-        syw.SetErr(ERR, "Cannot open the browser", "%s", qPrintable(program));
+        syw.SetErr(ERR, "Cannot open the browser", "%s", program.isEmpty() ? qPrintable(link) : qPrintable(program));
         return false;
     }
     exportLock = std::move(lock);
+    imported = false;
+#ifdef Q_OS_IOS
+    exportHint.start();
+#endif
     return true;
+}
+
+#ifdef Q_OS_IOS
+/**
+ * @details Shown before Safari opens, until the user ticks "Don't show this again" (QSettings key
+ * `ipados/hideDownloadSetup`). SYW cannot read Safari's settings, so it cannot tell whether this was done.
+ */
+void MainWindow::downloadSetup()
+{
+    QSettings settings("dholstei", "SYW");
+    if (settings.value("ipados/hideDownloadSetup", false).toBool()) return;
+
+    const QString name = (QString::fromStdString(syw.exportName) + ".md").toHtmlEscaped();
+    QMessageBox box(QMessageBox::Information, "Before the first export",
+                    "<p>SYW records the Markdown file you download from the online editor, but it can only "
+                    "see its own folder. Set Safari to save downloads there (once):</p>"
+                    "<ol><li>Open the <b>Settings</b> app, then <b>Apps &gt; Safari &gt; Downloads</b> "
+                    "(older iPadOS: <b>Safari &gt; Downloads</b>).</li>"
+                    "<li>Choose <b>Other...</b></li>"
+                    "<li>Pick <b>On My iPad &gt; SYW &gt; Downloads</b>.</li></ol>"
+                    "<p>Then download the document as Markdown, named <b>" + name + "</b>. "
+                    "This applies to all Safari downloads; change it back the same way.</p>"
+                    "<p>Tip: put Safari and SYW side by side (Split View) to see each revision arrive.</p>",
+                    QMessageBox::Ok, this);
+    box.setTextFormat(Qt::RichText);
+    QCheckBox* hide = new QCheckBox("Don't show this again", &box);
+    box.setCheckBox(hide);
+    box.exec();
+    if (hide->isChecked()) {
+        settings.setValue("ipados/hideDownloadSetup", true);
+        settings.sync();
+        if (settings.status() != QSettings::NoError) {
+            syw.SetErr(WARN, "Cannot remember the setting", "QSettings status %d", int(settings.status()));
+            MSG_ERR(syw.err);
+        }
+    }
+}
+#endif
+
+/// @details See the declaration. On iPadOS only folders directly inside Documents are offered.
+QString MainWindow::pickRepository()
+{
+#ifdef Q_OS_IOS
+    const QString docs = QStandardPaths::writableLocation(QStandardPaths::DocumentsLocation);
+    const QDir dir(docs);
+    QStringList repos;
+    for (const QString& entry : dir.entryList(QDir::Dirs | QDir::NoDotAndDotDot, QDir::Name)) {
+        if (QFileInfo::exists(dir.filePath(entry) + "/.git")) repos.append(entry);
+    }
+    if (docs.isEmpty() || repos.isEmpty()) {
+        syw.SetErr(WARN, "No document repository in SYW's folder",
+                   "In the Files app, copy or unzip a repository into On My iPad > SYW.\n%s", qPrintable(docs));
+        MSG_ERR(syw.err);
+        return QString();
+    }
+    bool ok = false;
+    const QString pick = QInputDialog::getItem(this, "Open online document", "Repository", repos, 0, false, &ok);
+    if (!ok || pick.isEmpty()) return QString();
+    return dir.filePath(pick);
+#else
+    return QFileDialog::getExistingDirectory(this, "Open online document repository");
+#endif
+}
+
+/// @details See the declaration.
+QTextBrowser* MainWindow::newViewer(const QString& title, int width, int height)
+{
+    QTextBrowser* viewer;
+#ifdef Q_OS_IOS
+    Q_UNUSED(width);
+    Q_UNUSED(height);
+    QDialog* box = new QDialog(this);
+    box->setAttribute(Qt::WA_DeleteOnClose);
+    box->setWindowTitle(title);
+    QVBoxLayout* layout = new QVBoxLayout(box);
+    QLabel* heading = new QLabel(title, box);       // no title bar shows it on iPadOS
+    layout->addWidget(heading);
+    viewer = new QTextBrowser(box);
+    viewer->setOpenLinks(false);
+    layout->addWidget(viewer);
+    QDialogButtonBox* buttons = new QDialogButtonBox(QDialogButtonBox::Close, box);
+    connect(buttons, &QDialogButtonBox::rejected, box, &QDialog::close);
+    layout->addWidget(buttons);
+    box->showMaximized();
+#else
+    viewer = new QTextBrowser(this);
+    viewer->setWindowFlag(Qt::Window);
+    viewer->setAttribute(Qt::WA_DeleteOnClose);
+    viewer->setOpenLinks(false);
+    viewer->setWindowTitle(title);
+    viewer->resize(width, height);
+    viewer->show();
+#endif
+    return viewer;
 }
 
 bool MainWindow::importExports()
@@ -557,6 +734,10 @@ bool MainWindow::importExports()
         }
         // Release the download name before the modal commit prompt. Scan again afterwards.
         pendingRevision = true;
+        imported = true;
+#ifdef Q_OS_IOS
+        exportHint.stop();
+#endif
     }
 }
 
@@ -670,14 +851,8 @@ void MainWindow::viewDocument()
     std::string content;
     if (!syw.FileAtCommit(hash.toStdString(), path.toUtf8().constData(), content)) return;
 
-    QTextBrowser* viewer = new QTextBrowser(this);
-    viewer->setWindowFlag(Qt::Window);
-    viewer->setAttribute(Qt::WA_DeleteOnClose);
-    viewer->setOpenLinks(false);
-    viewer->setWindowTitle(path + " @ " + hash);
+    QTextBrowser* viewer = newViewer(path + " @ " + hash, 700, 800);
     viewer->setMarkdown(QString::fromUtf8(content.c_str()));
-    viewer->resize(700, 800);
-    viewer->show();
 }
 
 /**
@@ -725,14 +900,8 @@ void MainWindow::viewDiff()
         "<br><small>Legend: <span style=\"background-color:#ffb3b3; text-decoration: line-through;\">removed</span> "
         "<span style=\"background-color:#b7f0b1; text-decoration: underline;\">added</span></small></p><hr>";
 
-    QTextBrowser* viewer = new QTextBrowser(this);
-    viewer->setWindowFlag(Qt::Window);
-    viewer->setAttribute(Qt::WA_DeleteOnClose);
-    viewer->setOpenLinks(false);
-    viewer->setWindowTitle("Diff " + oldHash + " .. " + newHash);
+    QTextBrowser* viewer = newViewer("Diff " + oldHash + " .. " + newHash, 800, 800);
     viewer->setHtml(header + QString::fromUtf8(html.c_str()));
-    viewer->resize(800, 800);
-    viewer->show();
 }
 
 /**
@@ -780,7 +949,16 @@ void MainWindow::configure()
         name->setEnabled(idle && web);
     };
     connect(online, &QCheckBox::toggled, &dlg, selectEditor);
-    selectEditor(syw.online);
+#if !QT_CONFIG(process)
+    // Only online editors here. The desktop commands stay in the file, unchanged, for the desktop.
+    online->setChecked(true);
+    online->setEnabled(false);
+    online->setToolTip("Only online editors work on this platform.");
+    form->setRowVisible(editor, false);
+    form->setRowVisible(toMd, false);
+    form->setRowVisible(browser, false);
+#endif
+    selectEditor(online->isChecked());
 
     QComboBox* level = new QComboBox(&dlg);
     level->addItems({"Word", "Line", "Paragraph"});     // index == SYW::diffLevel
@@ -790,6 +968,9 @@ void MainWindow::configure()
     QCheckBox* autoPush = new QCheckBox("Push after every commit (when a repository is set or a remote exists)", &dlg);
     autoPush->setChecked(syw.auto_push);
     form->addRow("Auto push", autoPush);
+#ifdef Q_OS_IOS
+    form->setRowVisible(autoPush, false);   // no Push on iPadOS yet; the setting is kept for the desktop
+#endif
 
     QComboBox* scope = new QComboBox(&dlg);
     scope->addItem("Default for all documents (" + QString::fromUtf8(syw.DefaultConfigPath.c_str()) + ")",
@@ -859,11 +1040,13 @@ void MainWindow::closeEvent(QCloseEvent* event)
     }
     if (exportLock) importExports();     // pick up completed downloads still in the debounce window
     debounce.stop();
+#if QT_CONFIG(process)
     if (editorProc.state() != QProcess::NotRunning) {
         editorProc.disconnect(this);       // we handle the shutdown ourselves
         editorProc.terminate();
         if (!editorProc.waitForFinished(3000)) editorProc.kill();
     }
+#endif
     syw.Exit();                            // final Save() + Quit()
     event->accept();
 }

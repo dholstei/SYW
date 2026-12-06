@@ -81,8 +81,17 @@ if(WIN32)
         rpcrt4
     )
 elseif(APPLE)
-    # Static libgit2 built with USE_SSH=libssh2 and USE_HTTPS=OpenSSL (see .github/workflows/include.sh),
-    # so its own dependencies are linked here: libssh2, OpenSSL, and zlib and iconv from the SDK.
+    # macOS and iPadOS (IOS). Static libgit2 built with USE_SSH=libssh2 and USE_HTTPS=OpenSSL (see
+    # .github/workflows/macos.sh and ipados.sh), so its own dependencies are linked here: libssh2, OpenSSL,
+    # and zlib and iconv from the SDK.
+    if(IOS)
+        # Qt's iOS Info.plist template plus the keys that show SYW's Documents folder in the Files app;
+        # Qt fills in its @...@ entries, CMake the ${...} ones. iPad only.
+        set_target_properties(SYW PROPERTIES
+            MACOSX_BUNDLE_GUI_IDENTIFIER "com.github.dholstei.SYW"
+            MACOSX_BUNDLE_INFO_PLIST "${CMAKE_CURRENT_SOURCE_DIR}/ios/Info.plist.in"
+            XCODE_ATTRIBUTE_TARGETED_DEVICE_FAMILY "2")
+    endif()
     set(LIBGIT2_ROOT "" CACHE PATH "libgit2 install prefix (lib/libgit2.a, include/git2.h)")
     set(LIBSSH2_ROOT "" CACHE PATH "libssh2 install prefix (lib/libssh2.a)")
     foreach(f "${LIBGIT2_ROOT}/lib/libgit2.a" "${LIBGIT2_ROOT}/include/git2.h" "${LIBSSH2_ROOT}/lib/libssh2.a")

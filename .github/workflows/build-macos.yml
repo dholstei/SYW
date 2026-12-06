@@ -53,7 +53,7 @@ jobs:
       - name: Build OpenSSL if cache missing
         if: steps.cache-openssl.outputs.cache-hit != 'true'
         run: |
-          source SYW/.github/workflows/include.sh
+          source SYW/.github/workflows/macos.sh
           build_openssl_macos "$OPENSSL_VERSION"
 
       # libssh2 and libgit2 link the OpenSSL above, so its version is part of the key
@@ -69,7 +69,7 @@ jobs:
       - name: Build libssh2 and libgit2 if cache missing
         if: steps.cache-git-deps.outputs.cache-hit != 'true'
         run: |
-          source SYW/.github/workflows/include.sh
+          source SYW/.github/workflows/macos.sh
           build_git_deps_macos "$LIBSSH2_VERSION" "$LIBGIT2_VERSION"
 
       - name: Install Qt (macOS desktop)
@@ -83,27 +83,27 @@ jobs:
 
       - name: Configure SYW
         run: |
-          source SYW/.github/workflows/include.sh
+          source SYW/.github/workflows/macos.sh
           configure_syw_macos
 
       - name: Build SYW and check build products
         run: |
-          source SYW/.github/workflows/include.sh
+          source SYW/.github/workflows/macos.sh
           build_syw_macos
 
       - name: Deploy Qt into SYW.app
         run: |
-          source SYW/.github/workflows/include.sh
+          source SYW/.github/workflows/macos.sh
           deploy_syw_macos
 
       - name: Smoke test SYW.app
         run: |
-          source SYW/.github/workflows/include.sh
+          source SYW/.github/workflows/macos.sh
           smoke_test_syw_macos
 
       - name: Package SYW.app
         run: |
-          source SYW/.github/workflows/include.sh
+          source SYW/.github/workflows/macos.sh
           package_syw_macos "$GITHUB_WORKSPACE/SYW-macos-arm64.zip"
 
       - name: Upload SYW.app
@@ -115,7 +115,7 @@ jobs:
 
       - name: Build and run XmlCls tests
         run: |
-          source SYW/.github/workflows/include.sh
+          source SYW/.github/workflows/macos.sh
           test_xmlcls_macos
 
       - name: Upload Build Log

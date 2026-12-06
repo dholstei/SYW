@@ -3,44 +3,118 @@ name: Build SYW for iPadOS
 on:
   push:
     branches: [ main, master ]
+  pull_request:
   workflow_dispatch:
+    inputs:
+      xmlcls_ref:
+        description: 'XmlCls branch, tag or commit to build against'
+        required: false
+        default: ''
+
+env:
+  LOG: /tmp/build-ipados.log
+  OPENSSL_VERSION: 3.3.2
+  LIBSSH2_VERSION: 1.11.1
+  LIBGIT2_VERSION: 1.9.7
+  QT_VERSION: 6.8.3
+  # ipados.sh reads it (deployment target for every library and SYW); part of the cache keys
+  IPADOS_MIN: '16.0'
 
 jobs:
-  build-ipados:
+  build-ipados-simulator:
     runs-on: macos-15
 
+    # SYW, XmlCls and cpp-base64 end up as siblings under $GITHUB_WORKSPACE,
+    # the layout SYW's and XmlCls's CMakeLists.txt expect (../XmlCls, ../cpp-base64).
     steps:
-      - name: Checkout repository and submodules
+      - name: Checkout SYW and submodules
         uses: actions/checkout@v4
         with:
+          path: SYW
           submodules: recursive
 
-      - name: Install Qt (macOS host + iOS/iPadOS target)
+      - name: Checkout XmlCls
+        uses: actions/checkout@v4
+        with:
+          repository: dholstei/XmlCls
+          ref: ${{ github.event.inputs.xmlcls_ref }}
+          path: XmlCls
+
+      # v1: arm64 simulator, iOS 16.0 minimum, static, no apps. Bump the suffix when the
+      # build recipe in ipados.sh changes.
+      - name: Restore cached OpenSSL for the iPad simulator
+        id: cache-openssl
+        uses: actions/cache@v4
+        with:
+          path: /tmp/openssl-ios-sim
+          key: openssl-${{ env.OPENSSL_VERSION }}-ios-sim-arm64-${{ env.IPADOS_MIN }}-v1
+
+      - name: Build OpenSSL if cache missing
+        if: steps.cache-openssl.outputs.cache-hit != 'true'
+        run: |
+          source SYW/.github/workflows/ipados.sh
+          build_openssl_ipados_sim "$OPENSSL_VERSION"
+
+      # libssh2 and libgit2 link the OpenSSL above, so its version is part of the key
+      - name: Restore cached libssh2 and libgit2 for the iPad simulator
+        id: cache-git-deps
+        uses: actions/cache@v4
+        with:
+          path: |
+            /tmp/libssh2-ios-sim
+            /tmp/libgit2-ios-sim
+          key: libgit2-${{ env.LIBGIT2_VERSION }}-libssh2-${{ env.LIBSSH2_VERSION }}-openssl-${{ env.OPENSSL_VERSION }}-ios-sim-arm64-${{ env.IPADOS_MIN }}-v1
+
+      - name: Build libssh2 and libgit2 if cache missing
+        if: steps.cache-git-deps.outputs.cache-hit != 'true'
+        run: |
+          source SYW/.github/workflows/ipados.sh
+          build_git_deps_ipados_sim "$LIBSSH2_VERSION" "$LIBGIT2_VERSION"
+
+      # The iOS kit; v4 also installs the macOS host Qt next to it (autodesktop)
+      - name: Install Qt for iOS
         uses: jurplel/install-qt-action@v4
         with:
-          version: '6.8.1'
-          host: 'mac'
-          target: 'ios'
-          arch: 'ios'
-          # Adjust if CMakeLists.txt requires additional add-on modules
-          modules: 'qt5compat qtsvg'
+          version: ${{ env.QT_VERSION }}
+          host: mac
+          target: ios
+          arch: ios
+          cache: true
 
-      - name: Configure CMake for iPadOS
+      - name: Configure SYW
         run: |
-          $Qt6_DIR/bin/qt-cmake -S . -B build -GXcode \
-            -DCMAKE_XCODE_ATTRIBUTE_TARGETED_DEVICE_FAMILY="2"
+          source SYW/.github/workflows/ipados.sh
+          configure_syw_ipados_sim
 
-      - name: Build for iPadOS Simulator
+      - name: Build SYW and check build products
         run: |
-          xcodebuild build \
-            -project build/*.xcodeproj \
-            -alltargets \
-            -configuration Release \
-            -destination "generic/platform=iOS Simulator" \
-            CODE_SIGNING_ALLOWED=NO
+          source SYW/.github/workflows/ipados.sh
+          build_syw_ipados_sim
 
-      - name: Upload built app artifact
+      - name: Smoke test SYW on an iPad simulator
+        run: |
+          source SYW/.github/workflows/ipados.sh
+          smoke_test_syw_ipados_sim
+
+      - name: Package SYW.app
+        run: |
+          source SYW/.github/workflows/ipados.sh
+          package_syw_ipados_sim "$GITHUB_WORKSPACE/SYW-ipados-simulator-arm64.zip"
+
+      - name: Upload SYW.app (iPad simulator)
         uses: actions/upload-artifact@v4
         with:
-          name: SYW-iPadOS-Simulator
-          path: build/Release-iphonesimulator/*.app
+          name: SYW-ipados-simulator-arm64
+          if-no-files-found: error
+          path: SYW-ipados-simulator-arm64.zip
+
+      - name: Upload Build Log and Screenshot
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-ipados-log
+          path: |
+            /tmp/build-ipados.log
+            /tmp/syw-ipad.png
+            /tmp/syw-ipad-stdout.log
+            /tmp/syw-ipad-stderr.log

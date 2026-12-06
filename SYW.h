@@ -252,6 +252,22 @@ public:
         [](const std::string&, std::string&, std::string&) { return false; };
 
     /**
+     * @brief Asks for the commit author when git knows none (`user.name` / `user.email` not set anywhere).
+     *
+     * CommitFiles() calls it when git_signature_default() finds no identity, then stores the answer in the
+     * repository's own configuration (`.git/config`, like `git config user.name ...` without `--global`), so
+     * each repository asks only once and the answer travels with a zipped repository. The default declines,
+     * which keeps the error telling the user to run `git config --global`. MainWindow sets it on iPadOS,
+     * where there is no global git configuration.
+     *
+     * @param name  Out: the author's name.
+     * @param email Out: the author's e-mail address.
+     * @returns `false` if the user cancelled; the commit then fails with the usual error.
+     */
+    std::function<bool(std::string& name, std::string& email)> GetIdentity =
+        [](std::string&, std::string&) { return false; };
+
+    /**
      * @brief `file` without its extension, directory kept.
      * @param file Absolute path, e.g. `/a/b/report.docx`.
      * @returns The path without extension, e.g. `/a/b/report`.

@@ -1255,7 +1255,8 @@ done:
  *     white space, surrounding and repeated blank lines).
  *  6. `-- <files>`: builds the commit's tree in a separate in-memory index, from HEAD's tree plus the
  *     index entries of exactly these files, so other staged changes stay out of the commit.
- *  7. Creates the commit on HEAD with author = committer = `user.name` / `user.email`.
+ *  7. Creates the commit on HEAD with author = committer = `user.name` / `user.email`. If git knows no author,
+ *     @ref GetIdentity is asked once and the answer is stored in the repository's `.git/config`.
  *
  * git hooks (`pre-commit` etc.) are not run: libgit2 does not run programs.
  */
@@ -1271,6 +1272,7 @@ bool SYW::CommitFiles(const std::vector<std::string>& files, bool& committed)
     git_tree* tree = nullptr;
     git_diff* diff = nullptr;
     git_signature* sig = nullptr;
+    git_config* cfg = nullptr;
     git_buf clean = GIT_BUF_INIT;
     git_diff_options opts;
     git_oid treeId, commitId;
@@ -1278,7 +1280,7 @@ bool SYW::CommitFiles(const std::vector<std::string>& files, bool& committed)
     const git_commit* parents[1];
     std::vector<std::string> rel;
     std::vector<char*> specs;
-    std::string root, path, msg;
+    std::string root, path, msg, who, mail;
     FILE* fp;
     size_t i;
     int rc, state;
@@ -1400,6 +1402,23 @@ bool SYW::CommitFiles(const std::vector<std::string>& files, bool& committed)
     }
 
     rc = git_signature_default(&sig, repo);
+    if (rc == GIT_ENOTFOUND && GetIdentity(who, mail)) {
+        // Keep the answer in this repository's .git/config, like `git config user.name` without --global.
+        rc = git_repository_config(&cfg, repo);
+        if (rc < 0) {
+            SetErr(ERR, "Cannot open the repository's git configuration", "%s\nlibgit2 error %d: %s",
+                   root.c_str(), rc, GitMsg());
+            goto done;
+        }
+        rc = git_config_set_string(cfg, "user.name", who.c_str());
+        if (rc == 0) rc = git_config_set_string(cfg, "user.email", mail.c_str());
+        if (rc < 0) {
+            SetErr(ERR, "Cannot store the commit author in the repository", "%s\nlibgit2 error %d: %s",
+                   root.c_str(), rc, GitMsg());
+            goto done;
+        }
+        rc = git_signature_default(&sig, repo);
+    }
     if (rc < 0) {
         SetErr(ERR, rc == GIT_ENOTFOUND ? "git user.name / user.email are not set" : "Cannot determine the commit author",
                "Set them, e.g. git config --global user.name \"Your Name\" and "
@@ -1443,6 +1462,7 @@ bool SYW::CommitFiles(const std::vector<std::string>& files, bool& committed)
 
 done:
     git_buf_dispose(&clean);
+    git_config_free(cfg);
     git_signature_free(sig);
     git_diff_free(diff);
     git_tree_free(tree);
