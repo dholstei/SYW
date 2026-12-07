@@ -23,18 +23,9 @@
 #include <QApplication>
 #include <QMessageBox>
 
-/**
- * @brief Definition of the error publisher (declared in Error.h).
- *
- * @details This definition satisfies the linker and gives a CLI behaviour: print level, message and
- * data with printf(). The Qt application replaces it once, at the top of main(), with a popup.
- */
-// CLI default: print the error. main() replaces this with a Qt popup.
-std::function<void(const Error&)> Error::Publisher = [](const Error& e) {
-    printf("%s: %s", LvlStr(e.level).c_str(), e.msg.c_str());
-    if (!e.data.empty()) printf(" (%s)", e.data.c_str());
-    printf("\n");
-};
+// Error::Publisher is defined once, in XmlCls (Error.cpp), with a printf() default.
+// main() replaces it with a Qt popup. Do not define it here: when XmlCls is linked as
+// object files (the iPadOS Xcode build) a second definition is a duplicate symbol.
 
 /**
  * @brief Application entry point.
