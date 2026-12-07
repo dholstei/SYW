@@ -50,6 +50,12 @@ if(NOT EXISTS "${XMLCLS_DIR}/CMakeLists.txt")
     message(FATAL_ERROR "Expected the XmlCls project in ${XMLCLS_DIR}. Check XMLCLS_DIR.")
 endif()
 add_subdirectory("${XMLCLS_DIR}" XmlCls EXCLUDE_FROM_ALL)
+if(CMAKE_GENERATOR STREQUAL "Xcode")
+    # For an iOS SDK, Xcode builds XmlCls's archive in lib/<config>-<sdk> but CMake links lib/<config>.
+    # With a generator expression CMake appends nothing and uses this one folder for both.
+    set_target_properties(XmlCls PROPERTIES
+        ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/XmlCls/lib/$<CONFIG>")
+endif()
 
 qt_add_executable(SYW
     SYW.cpp SYW.h
