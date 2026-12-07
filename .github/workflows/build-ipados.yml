@@ -41,10 +41,11 @@ jobs:
           path: XmlCls
 
       # v1: arm64 simulator, iOS 16.0 minimum, static, no apps. Bump the suffix when the
-      # build recipe in ipados.sh changes.
+      # build recipe in ipados.sh changes. Restore and save are separate steps so the
+      # libraries are cached even when a later step fails.
       - name: Restore cached OpenSSL for the iPad simulator
         id: cache-openssl
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: /tmp/openssl-ios-sim
           key: openssl-${{ env.OPENSSL_VERSION }}-ios-sim-arm64-${{ env.IPADOS_MIN }}-v1
@@ -55,10 +56,18 @@ jobs:
           source SYW/.github/workflows/ipados.sh
           build_openssl_ipados_sim "$OPENSSL_VERSION"
 
+      # Saved right after it was built (actions/cache only saves when the whole job succeeds)
+      - name: Save OpenSSL to the cache
+        if: steps.cache-openssl.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: /tmp/openssl-ios-sim
+          key: ${{ steps.cache-openssl.outputs.cache-primary-key }}
+
       # libssh2 and libgit2 link the OpenSSL above, so its version is part of the key
       - name: Restore cached libssh2 and libgit2 for the iPad simulator
         id: cache-git-deps
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: |
             /tmp/libssh2-ios-sim
@@ -70,6 +79,15 @@ jobs:
         run: |
           source SYW/.github/workflows/ipados.sh
           build_git_deps_ipados_sim "$LIBSSH2_VERSION" "$LIBGIT2_VERSION"
+
+      - name: Save libssh2 and libgit2 to the cache
+        if: steps.cache-git-deps.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            /tmp/libssh2-ios-sim
+            /tmp/libgit2-ios-sim
+          key: ${{ steps.cache-git-deps.outputs.cache-primary-key }}
 
       # The iOS kit; v4 also installs the macOS host Qt next to it (autodesktop)
       - name: Install Qt for iOS

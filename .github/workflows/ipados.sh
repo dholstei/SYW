@@ -27,8 +27,8 @@ OPENSSL_PREFIX=/tmp/openssl-ios-sim
 LIBSSH2_PREFIX=/tmp/libssh2-ios-sim
 LIBGIT2_PREFIX=/tmp/libgit2-ios-sim
 
-# SYW build tree and products. The Xcode generator puts the app in <config>-<sdk>/; XmlCls's
-# archive goes to XmlCls/lib/<config>/ (fixed with a generator expression in CMakeLists.txt).
+# SYW build tree and products. The Xcode generator puts the app in <config>-<sdk>/. Under Xcode
+# SYW links XmlCls's object files directly (no libXmlCls.a, see CMakeLists.txt).
 SYW_BUILD="build-ios-sim"
 SYW_CONFIG="Release"
 SYW_PRODUCTS="${SYW_BUILD}/${SYW_CONFIG}-${IPADOS_SDK}"
@@ -217,8 +217,11 @@ function build_syw_ipados_sim() {
             -configuration "$SYW_CONFIG" -sdk "$IPADOS_SDK" -arch "$IPADOS_ARCH" \
             CODE_SIGNING_ALLOWED=NO
 
-    check_archive "XmlCls archive" "${SYW_BUILD}/XmlCls/lib/${SYW_CONFIG}/libXmlCls.a" XmlCls
     check_macho   "SYW executable" "$SYW_EXE"
+    # XmlCls's object files are linked into the app itself
+    run_step "SYW contains XmlCls (XmlDoc, XmlJrnl symbols)" \
+        bash -c 'syms=$(nm -U "$1") || exit 1
+                 printf "%s\n" "$syms" | grep -q "XmlDoc" && printf "%s\n" "$syms" | grep -q "XmlJrnl"' _ "$SYW_EXE"
 
     # Info.plist: the Files-app keys and the bundle identifier the simulator steps use
     PLIST="${SYW_APP}/Info.plist"

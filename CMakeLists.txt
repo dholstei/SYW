@@ -50,11 +50,13 @@ if(NOT EXISTS "${XMLCLS_DIR}/CMakeLists.txt")
     message(FATAL_ERROR "Expected the XmlCls project in ${XMLCLS_DIR}. Check XMLCLS_DIR.")
 endif()
 add_subdirectory("${XMLCLS_DIR}" XmlCls EXCLUDE_FROM_ALL)
+# XmlCls is a static library with no sources of its own (it links the XmlClsObjects object
+# library), and Xcode makes no archive for such a target (see CMake's add_library(OBJECT) notes).
+# Under Xcode (iPadOS) SYW therefore links XmlCls's object files directly.
 if(CMAKE_GENERATOR STREQUAL "Xcode")
-    # For an iOS SDK, Xcode builds XmlCls's archive in lib/<config>-<sdk> but CMake links lib/<config>.
-    # With a generator expression CMake appends nothing and uses this one folder for both.
-    set_target_properties(XmlCls PROPERTIES
-        ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/XmlCls/lib/$<CONFIG>")
+    set(xmlcls_link XmlClsObjects)
+else()
+    set(xmlcls_link XmlCls)
 endif()
 
 qt_add_executable(SYW
@@ -81,7 +83,7 @@ if(WIN32)
     target_include_directories(SYW PRIVATE "${LIBGIT2_ROOT}/include")
     target_link_libraries(SYW PRIVATE
         Qt6::Widgets
-        XmlCls
+        ${xmlcls_link}
         "${libgit2_lib}"
         winhttp
         rpcrt4
@@ -111,7 +113,7 @@ elseif(APPLE)
     target_include_directories(SYW PRIVATE "${LIBGIT2_ROOT}/include")
     target_link_libraries(SYW PRIVATE
         Qt6::Widgets
-        XmlCls
+        ${xmlcls_link}
         "${LIBGIT2_ROOT}/lib/libgit2.a"
         "${LIBSSH2_ROOT}/lib/libssh2.a"
         OpenSSL::SSL
