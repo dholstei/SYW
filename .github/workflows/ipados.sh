@@ -18,8 +18,10 @@ IPADOS_MIN="${IPADOS_MIN:-16.0}"
 # macos.sh exports MACOSX_DEPLOYMENT_TARGET; it must not leak into an iOS build.
 unset MACOSX_DEPLOYMENT_TARGET
 
-# The macos-15 runners are Apple Silicon and run arm64 simulators.
-IPADOS_ARCH="arm64"
+# Qt's prebuilt iOS simulator libraries are x86_64 only (an arm64 slice is the device's), so
+# every simulator library and SYW are x86_64, and the simulator runs SYW under Rosetta on the
+# Apple Silicon runner. A device build (later) is arm64.
+IPADOS_ARCH="x86_64"
 IPADOS_SDK="iphonesimulator"
 
 # Install prefixes of the cached static dependencies (simulator builds)
@@ -90,7 +92,7 @@ function build_openssl_ipados_sim() {
 
     # Plain iossimulator-xcrun has no -arch flag, so it would follow whatever the host is.
     run_step "Configure OpenSSL (iPhoneSimulator ${IPADOS_ARCH})" \
-        ./Configure iossimulator-arm64-xcrun no-shared no-tests no-apps \
+        ./Configure "iossimulator-${IPADOS_ARCH}-xcrun" no-shared no-tests no-apps \
             "-mios-simulator-version-min=${IPADOS_MIN}" \
             --prefix="$OPENSSL_PREFIX" --libdir=lib
     run_step "Compile OpenSSL (iPhoneSimulator)" make -j"$NCPU"
@@ -285,6 +287,11 @@ function smoke_test_syw_ipados_sim() {
     cd "$GITHUB_WORKSPACE" || exit 1
     require_file "SYW executable" "$SYW_EXE"
     UDID=$(boot_ipad_simulator) || exit 1
+
+    # SYW is x86_64 (see IPADOS_ARCH): the simulator needs Rosetta to run it.
+    run_step "Rosetta available for the x86_64 simulator app" \
+        bash -c 'arch -x86_64 /usr/bin/true 2>/dev/null || softwareupdate --install-rosetta --agree-to-license'
+    run_step "Rosetta runs x86_64 code" arch -x86_64 /usr/bin/true
 
     run_step "Install SYW.app on ${UDID}" xcrun simctl install "$UDID" "$SYW_APP"
     run_step "Launch ${SYW_BUNDLE_ID}" \

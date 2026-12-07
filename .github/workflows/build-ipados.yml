@@ -40,7 +40,7 @@ jobs:
           ref: ${{ github.event.inputs.xmlcls_ref }}
           path: XmlCls
 
-      # v1: arm64 simulator, iOS 16.0 minimum, static, no apps. Bump the suffix when the
+      # v1: x86_64 simulator (Qt's simulator libraries are x86_64), iOS 16.0 minimum, static, no apps. Bump the suffix when the
       # build recipe in ipados.sh changes. Restore and save are separate steps so the
       # libraries are cached even when a later step fails.
       - name: Restore cached OpenSSL for the iPad simulator
@@ -48,7 +48,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: /tmp/openssl-ios-sim
-          key: openssl-${{ env.OPENSSL_VERSION }}-ios-sim-arm64-${{ env.IPADOS_MIN }}-v1
+          key: openssl-${{ env.OPENSSL_VERSION }}-ios-sim-x86_64-${{ env.IPADOS_MIN }}-v1
 
       - name: Build OpenSSL if cache missing
         if: steps.cache-openssl.outputs.cache-hit != 'true'
@@ -72,7 +72,7 @@ jobs:
           path: |
             /tmp/libssh2-ios-sim
             /tmp/libgit2-ios-sim
-          key: libgit2-${{ env.LIBGIT2_VERSION }}-libssh2-${{ env.LIBSSH2_VERSION }}-openssl-${{ env.OPENSSL_VERSION }}-ios-sim-arm64-${{ env.IPADOS_MIN }}-v1
+          key: libgit2-${{ env.LIBGIT2_VERSION }}-libssh2-${{ env.LIBSSH2_VERSION }}-openssl-${{ env.OPENSSL_VERSION }}-ios-sim-x86_64-${{ env.IPADOS_MIN }}-v1
 
       - name: Build libssh2 and libgit2 if cache missing
         if: steps.cache-git-deps.outputs.cache-hit != 'true'
@@ -117,14 +117,14 @@ jobs:
       - name: Package SYW.app
         run: |
           source SYW/.github/workflows/ipados.sh
-          package_syw_ipados_sim "$GITHUB_WORKSPACE/SYW-ipados-simulator-arm64.zip"
+          package_syw_ipados_sim "$GITHUB_WORKSPACE/SYW-ipados-simulator-x86_64.zip"
 
       - name: Upload SYW.app (iPad simulator)
         uses: actions/upload-artifact@v4
         with:
-          name: SYW-ipados-simulator-arm64
+          name: SYW-ipados-simulator-x86_64
           if-no-files-found: error
-          path: SYW-ipados-simulator-arm64.zip
+          path: SYW-ipados-simulator-x86_64.zip
 
       - name: Upload Build Log and Screenshot
         if: always()
